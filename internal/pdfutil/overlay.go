@@ -132,7 +132,10 @@ func drawStampText(dc *gg.Context, text string, boxX, boxY, boxW, boxH float64) 
 		size = math.Max(minSize, size-0.25)
 	}
 	dc.SetColor(inkColor)
-	dc.DrawStringAnchored(text, boxX+fieldPadding, boxY+boxH/2, 0, 0.35)
+	// Sit the baseline just above the bottom of the box (the form line), like handwriting,
+	// instead of floating in the middle; leave room for descenders.
+	baseline := boxY + boxH - math.Max(1, math.Min(boxH*0.22, size*0.25))
+	dc.DrawStringAnchored(text, boxX+fieldPadding, baseline, 0, 0)
 	return nil
 }
 

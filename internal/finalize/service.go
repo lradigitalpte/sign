@@ -201,6 +201,10 @@ func appearanceText(fieldType string, value json.RawMessage, signerName string) 
 		// Drawn as a check mark from stamp.Checked, not as text.
 		return ""
 	case "date":
+		// Stamp the date as the signer saw it; older values may only carry the ISO date.
+		if text, _ := payload["text"].(string); strings.TrimSpace(text) != "" {
+			return strings.TrimSpace(text)
+		}
 		if iso, _ := payload["iso"].(string); strings.TrimSpace(iso) != "" {
 			return strings.TrimSpace(iso)
 		}

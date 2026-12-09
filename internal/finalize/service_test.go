@@ -15,6 +15,9 @@ func TestAppearanceText(t *testing.T) {
 	if got := appearanceText("checkbox", json.RawMessage(`{"checked":true}`), "Ada"); got != "" {
 		t.Fatalf("checkbox=%q", got)
 	}
+	if got := appearanceText("date", json.RawMessage(`{"iso":"2026-08-30","text":"Aug 30, 2026"}`), "Ada"); got != "Aug 30, 2026" {
+		t.Fatalf("date with text=%q", got)
+	}
 	if got := appearanceText("date", json.RawMessage(`{"iso":"2026-08-30"}`), "Ada"); got != "2026-08-30" {
 		t.Fatalf("date=%q", got)
 	}

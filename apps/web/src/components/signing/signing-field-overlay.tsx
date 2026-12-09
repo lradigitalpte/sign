@@ -1,7 +1,7 @@
 "use client";
 
 import { X } from "lucide-react";
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { clampPlacement } from "@/lib/field-placement";
 import type { SigningField } from "@/lib/platform-api";
@@ -139,8 +139,23 @@ export function SigningFieldOverlay({
 
   const display = appearance ?? (field.value as { text?: string; image?: string } | undefined);
 
+  // Tiny fields (checkboxes) get their handles pushed outside the box so they don't hide it.
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [small, setSmall] = useState(false);
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!box || !selected) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const rect = entry.target.getBoundingClientRect();
+      setSmall(rect.width < 28 || rect.height < 24);
+    });
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [selected]);
+
   return (
     <div
+      ref={boxRef}
       data-field-id={fieldId}
       style={{ left: `${field.x}%`, top: `${field.y}%`, width: `${field.width}%`, height: `${field.height}%` }}
       className={cn(
@@ -185,9 +200,12 @@ export function SigningFieldOverlay({
                 event.stopPropagation();
                 onRemove();
               }}
-              className="absolute -right-2 -top-2 z-40 flex size-5 items-center justify-center rounded-full border-2 border-white bg-destructive text-white shadow-md transition hover:scale-110"
+              className={cn(
+                "absolute z-40 flex items-center justify-center rounded-full border-2 border-white bg-destructive text-white shadow-md transition hover:scale-110",
+                small ? "-right-5 -top-5 size-4" : "-right-2 -top-2 size-5",
+              )}
             >
-              <X className="size-3 stroke-[3]" />
+              <X className={cn("stroke-[3]", small ? "size-2.5" : "size-3")} />
             </button>
           ) : null}
           <button
@@ -198,7 +216,10 @@ export function SigningFieldOverlay({
             onPointerMove={moveResize}
             onPointerUp={endResize}
             onPointerCancel={endResize}
-            className="absolute -bottom-2 -right-2 z-40 size-5 cursor-se-resize rounded-full border-2 border-white bg-primary shadow-md"
+            className={cn(
+              "absolute z-40 cursor-se-resize rounded-full border-2 border-white bg-primary shadow-md",
+              small ? "-bottom-5 -right-5 size-4" : "-bottom-2 -right-2 size-5",
+            )}
           />
         </>
       ) : null}

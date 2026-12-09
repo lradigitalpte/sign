@@ -655,6 +655,8 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
   };
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    // Leave any sidebar input (e.g. Field Label) so keyboard shortcuts reach the canvas again.
+    if (isTypingTarget(document.activeElement)) (document.activeElement as HTMLElement).blur();
     if (!isDraft || activeTab === "preview") return;
     if (event.target !== event.currentTarget) return;
     if (event.button !== 0) return;
@@ -719,6 +721,8 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
   };
 
   const handleFieldMoveStart = (event: React.PointerEvent<HTMLDivElement>, field: EnvelopeField) => {
+    // Leave any sidebar input (e.g. Field Label) so keyboard shortcuts reach the canvas again.
+    if (isTypingTarget(document.activeElement)) (document.activeElement as HTMLElement).blur();
     if (!isDraft || activeTab === "preview") return;
     if ((event.target as HTMLElement).closest("button")) return;
 
@@ -1655,7 +1659,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                       className="absolute flex items-center justify-center rounded-[3px] border border-primary/40 bg-primary/10 px-2 text-[10px] font-semibold text-primary overflow-hidden"
                     >
                       <span className="truncate">
-                        {field.type === "signature" ? `✍️ [Signed: ${rec.name}]` : field.type === "date" ? new Date().toLocaleDateString() : field.label || field.type}
+                        {field.type === "signature" ? `✍️ [Signed: ${rec.name}]` : field.type === "date" ? new Date().toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" }) : field.label || field.type}
                       </span>
                     </div>
                   );

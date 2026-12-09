@@ -217,7 +217,7 @@ FROM weeks w ORDER BY w.week`, workspaceID, usageWeeks)
 	}
 	err = s.db.QueryRow(ctx, `
 SELECT
-  (SELECT count(*) FROM envelopes WHERE organization_id = $1::uuid AND sent_at >= date_trunc('month', now())),
+  (SELECT count(*) FROM envelopes e WHERE e.organization_id = $1::uuid AND e.sent_at >= date_trunc('month', now()) AND NOT `+billing.SelfSignCondition("e")+`),
   (SELECT count(DISTINCT created_by) FROM envelopes WHERE organization_id = $1::uuid AND sent_at > now() - interval '30 days'),
   (SELECT COALESCE(sum(d.size_bytes), 0) FROM documents d JOIN envelopes e ON e.id = d.envelope_id WHERE e.organization_id = $1::uuid),
   (SELECT count(*) FROM documents d JOIN envelopes e ON e.id = d.envelope_id WHERE e.organization_id = $1::uuid)`, workspaceID).

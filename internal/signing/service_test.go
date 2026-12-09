@@ -65,3 +65,31 @@ func TestCompleteRejectsMissingRequiredFields(t *testing.T) {
 		t.Fatalf("error=%v", err)
 	}
 }
+
+func TestFieldCompletedCheckbox(t *testing.T) {
+	cases := []struct {
+		name      string
+		fieldType string
+		completed bool
+		value     string
+		want      bool
+	}{
+		{"checked box", "checkbox", true, `{"checked":true}`, true},
+		{"unchecked box", "checkbox", true, `{"checked":false}`, false},
+		{"empty box", "checkbox", false, ``, false},
+		{"text with value", "text", true, `{"text":"Acme"}`, true},
+		{"empty text", "text", false, ``, false},
+	}
+	for _, tc := range cases {
+		if got := fieldCompleted(tc.fieldType, tc.completed, json.RawMessage(tc.value)); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	fields := []Field{
+		{RecipientID: "r1", Type: "checkbox", Required: true, Completed: fieldCompleted("checkbox", true, json.RawMessage(`{"checked":false}`))},
+		{RecipientID: "r1", Type: "text", Required: true, Completed: true},
+	}
+	if got := remainingRequired(fields, "r1"); got != 1 {
+		t.Fatalf("remainingRequired with an unticked required box = %d, want 1", got)
+	}
+}

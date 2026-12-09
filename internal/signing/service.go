@@ -343,7 +343,8 @@ func (s *Service) Complete(ctx context.Context, tokenHash []byte, audit AuditCon
 	if err != nil {
 		return Session{}, err
 	}
-	if remainingRequired(session.Fields, session.Recipient.ID) > 0 && session.Recipient.Role == "signer" {
+	// Every role with required fields assigned (signers and approvers alike) must fill them first.
+	if remainingRequired(session.Fields, session.Recipient.ID) > 0 {
 		return Session{}, ErrNotReady
 	}
 	if err := s.store.Complete(ctx, session.Recipient.ID, audit); err != nil {
@@ -547,6 +548,18 @@ func (s *Service) requireActive(ctx context.Context, tokenHash []byte) (Session,
 		return Session{}, ErrUnavailable
 	}
 	return session, nil
+}
+
+// fieldCompleted reports whether a field counts as filled. A checkbox only counts while it is
+// checked, so unticking a required box makes the signer tick it again before finishing.
+func fieldCompleted(fieldType string, hasCompletedAt bool, value json.RawMessage) bool {
+	if fieldType == "checkbox" {
+		var payload struct {
+			Checked bool `json:"checked"`
+		}
+		return len(value) > 0 && json.Unmarshal(value, &payload) == nil && payload.Checked
+	}
+	return hasCompletedAt || len(value) > 0
 }
 
 func remainingRequired(fields []Field, recipientID string) int {
