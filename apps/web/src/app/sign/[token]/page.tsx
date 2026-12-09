@@ -8,6 +8,7 @@ import { use, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { PdfPage, PdfPager } from "@/components/shared/pdf-page";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { signingLinkErrorMessage } from "@/lib/field-placement";
 import { ApiError, declineSigning, getSigningSession, signingAttachmentPath, signingDocumentPath, viewSigningSession, type SigningSession } from "@/lib/platform-api";
 
 export default function RecipientDocumentReviewPage({ params }: { params: Promise<{ token: string }> }) {
@@ -41,7 +42,7 @@ export default function RecipientDocumentReviewPage({ params }: { params: Promis
         }
       } catch (caught) {
         if (!cancelled) {
-          setError(caught instanceof Error ? caught.message : "Unable to load signing session");
+          setError(signingLinkErrorMessage(caught));
         }
       }
     })();
@@ -54,6 +55,7 @@ export default function RecipientDocumentReviewPage({ params }: { params: Promis
     return (
       <main className="grid flex-1 place-items-center px-6">
         <div className="max-w-md rounded-3xl border bg-background p-6 text-center">
+          <XCircle className="mx-auto mb-3 size-8 text-muted-foreground" />
           <p className="font-semibold">{error}</p>
         </div>
       </main>

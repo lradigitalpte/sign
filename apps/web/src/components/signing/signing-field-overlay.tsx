@@ -1,5 +1,6 @@
 "use client";
 
+import { X } from "lucide-react";
 import { useRef } from "react";
 
 import { clampPlacement } from "@/lib/field-placement";
@@ -12,9 +13,12 @@ type SigningFieldOverlayProps = {
   className?: string;
   movable?: boolean;
   field: SigningField;
+  /** Rendered as data-field-id so the page can scroll a field into view. */
+  fieldId?: string;
   onActivate?: () => void;
   onPlacementChange: (placement: { page: number; x: number; y: number; width: number; height: number }) => void;
   onPlacementCommit?: () => void;
+  onRemove?: () => void;
   selected?: boolean;
   readOnly?: boolean;
 };
@@ -25,9 +29,11 @@ export function SigningFieldOverlay({
   className,
   movable = false,
   field,
+  fieldId,
   onActivate,
   onPlacementChange,
   onPlacementCommit,
+  onRemove,
   selected = false,
   readOnly = false,
 }: SigningFieldOverlayProps) {
@@ -135,11 +141,13 @@ export function SigningFieldOverlay({
 
   return (
     <div
+      data-field-id={fieldId}
       style={{ left: `${field.x}%`, top: `${field.y}%`, width: `${field.width}%`, height: `${field.height}%` }}
       className={cn(
-        "absolute z-20 flex items-center justify-center overflow-hidden rounded-[2px] bg-white/95 px-1.5 text-zinc-800 shadow-sm ring-2 [container-type:size]",
+        "absolute z-20 flex items-center justify-center rounded-[2px] bg-white/95 px-1.5 text-zinc-800 shadow-sm ring-2 [container-type:size]",
         field.completed ? "ring-emerald-500" : selected ? "ring-primary shadow-md" : readOnly ? "ring-zinc-300" : "ring-yellow-400 hover:ring-orange-400",
         movable ? "cursor-grab active:cursor-grabbing" : "",
+        movable && selected ? "overflow-visible" : "overflow-hidden",
         selected && movable ? "z-30" : "",
         className,
       )}
@@ -158,15 +166,30 @@ export function SigningFieldOverlay({
     >
       {display?.image ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img alt="" src={display.image} className="pointer-events-none h-full w-full object-contain" />
+        <img alt="" src={display.image} className="pointer-events-none h-full w-full object-contain object-left" />
       ) : (
-        <span className="pointer-events-none block w-full truncate text-center text-[clamp(10px,18cqw,14px)] font-medium leading-tight">
+        <span className={cn("pointer-events-none block w-full truncate text-[clamp(8px,min(18cqw,72cqh),14px)] font-medium leading-tight", display?.text ? "text-left" : "text-center")}>
           {display?.text || field.label || field.type}
         </span>
       )}
       {movable && selected ? (
         <>
           <span className="pointer-events-none absolute -left-1 -top-1 size-2.5 rounded-full border-2 border-white bg-primary shadow" />
+          {onRemove ? (
+            <button
+              type="button"
+              aria-label="Remove field"
+              title="Remove field (Delete)"
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation();
+                onRemove();
+              }}
+              className="absolute -right-2 -top-2 z-40 flex size-5 items-center justify-center rounded-full border-2 border-white bg-destructive text-white shadow-md transition hover:scale-110"
+            >
+              <X className="size-3 stroke-[3]" />
+            </button>
+          ) : null}
           <button
             type="button"
             aria-label="Resize field"

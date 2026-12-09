@@ -30,14 +30,17 @@ import {
   Minus,
   Paperclip,
   PenTool,
+  MoreHorizontal,
+  MousePointerClick,
   Plus,
-  RotateCw,
+  Redo2,
   Search,
   Send,
   Settings,
   Sparkles,
   Trash2,
   Type,
+  Undo2,
   User,
   UserCheck,
   Users,
@@ -51,6 +54,7 @@ import { use, useEffect, useMemo, useRef, useState } from "react";
 import { AttachmentsDialog } from "@/components/envelopes/attachments-dialog";
 import { DocumentSettingsDialog } from "@/components/envelopes/document-settings-dialog";
 import { PdfPage, PdfPager } from "@/components/shared/pdf-page";
+import { FieldPlacementLayer } from "@/components/signing/field-placement-layer";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -60,6 +64,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Select,
   SelectContent,
@@ -78,6 +89,7 @@ import {
   useMe,
   usePlatformToken,
 } from "@/hooks/use-envelope-api";
+import { handleUndoShortcut, isTypingTarget, useUndoHistory } from "@/hooks/use-undo-history";
 import {
   ApiError,
   createEnvelopeField,
@@ -98,17 +110,40 @@ import { isSoloSelfSign, openWorkspaceSigningSession } from "@/lib/self-sign-flo
 import { cn } from "@/lib/utils";
 
 type FieldType = EnvelopeField["type"];
+type FieldPatch = Partial<Pick<EnvelopeField, "recipientId" | "page" | "x" | "y" | "width" | "height" | "label" | "required" | "options">>;
+type FieldSnapshot = Omit<EnvelopeField, "id" | "createdAt" | "updatedAt">;
+
+function snapshotOf(field: EnvelopeField): FieldSnapshot {
+  return {
+    documentId: field.documentId,
+    recipientId: field.recipientId,
+    type: field.type,
+    page: field.page,
+    x: field.x,
+    y: field.y,
+    width: field.width,
+    height: field.height,
+    label: field.label,
+    required: field.required,
+    options: field.options,
+  };
+}
+
+function pickPatch(field: EnvelopeField, keys: Array<keyof FieldPatch>): FieldPatch {
+  return Object.fromEntries(keys.map((key) => [key, field[key]])) as FieldPatch;
+}
 
 const defaultSizes: Record<FieldType, { width: number; height: number }> = {
-  signature: { width: 26, height: 6.2 },
-  initials: { width: 14, height: 6.2 },
-  name: { width: 24, height: 5.5 },
-  date: { width: 20, height: 5.5 },
-  text: { width: 24, height: 5.5 },
-  checkbox: { width: 6, height: 4.5 },
-  attachment: { width: 26, height: 6.2 },
-  dropdown: { width: 24, height: 5.5 },
-  radio: { width: 28, height: 5.5 },
+  // Percent of the page. Heights are about one line of form text on a Letter/A4 page.
+  signature: { width: 24, height: 4.5 },
+  initials: { width: 10, height: 4 },
+  name: { width: 24, height: 2.4 },
+  date: { width: 16, height: 2.4 },
+  text: { width: 24, height: 2.4 },
+  checkbox: { width: 2.6, height: 2 },
+  attachment: { width: 24, height: 4 },
+  dropdown: { width: 22, height: 2.4 },
+  radio: { width: 26, height: 2.4 },
 };
 
 const DEFAULT_CHOICE_OPTIONS = ["Option 1", "Option 2"];
@@ -118,8 +153,8 @@ function roundCoord(value: number) {
 }
 
 function clampPlacement(x: number, y: number, width: number, height: number) {
-  const nextWidth = Math.min(100, Math.max(5, roundCoord(width)));
-  const nextHeight = Math.min(100, Math.max(3.5, roundCoord(height)));
+  const nextWidth = Math.min(100, Math.max(1.5, roundCoord(width)));
+  const nextHeight = Math.min(100, Math.max(1.5, roundCoord(height)));
   return {
     x: Math.max(0, Math.min(roundCoord(100 - nextWidth), roundCoord(x))),
     y: Math.max(0, Math.min(roundCoord(100 - nextHeight), roundCoord(y))),
@@ -171,8 +206,17 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   const [isSaveTemplateOpen, setIsSaveTemplateOpen] = useState(false);
 
-  const pendingPatches = useRef(new Map<string, Partial<Pick<EnvelopeField, "recipientId" | "page" | "x" | "y" | "width" | "height" | "label" | "required">>>());
+  const [placingType, setPlacingType] = useState<FieldType | null>(null);
+  const history = useUndoHistory({
+    onError: (caught) => setError(caught instanceof ApiError ? caught.message : t("saveError")),
+  });
+  const keyHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  const canvasRef = useRef<HTMLElement>(null);
+
+  const pendingPatches = useRef(new Map<string, FieldPatch>());
   const patchTimers = useRef(new Map<string, number>());
+  const inFlightSaves = useRef(new Set<Promise<unknown>>());
+  const flushAllRef = useRef<() => Promise<void>>(async () => {});
   const justDraggedRef = useRef(false);
 
   const envelope = envelopeQuery.data;
@@ -203,11 +247,25 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
   }, [recipients]);
 
   useEffect(() => {
+    const timers = patchTimers.current;
+    const flushOnExit = flushAllRef;
     return () => {
-      for (const timer of patchTimers.current.values()) {
+      // Leaving the editor: send queued edits instead of dropping them.
+      void flushOnExit.current().catch(() => undefined);
+      for (const timer of timers.values()) {
         window.clearTimeout(timer);
       }
     };
+  }, []);
+
+  useEffect(() => {
+    const warnIfUnsaved = (event: BeforeUnloadEvent) => {
+      if (pendingPatches.current.size > 0 || inFlightSaves.current.size > 0) {
+        event.preventDefault();
+      }
+    };
+    window.addEventListener("beforeunload", warnIfUnsaved);
+    return () => window.removeEventListener("beforeunload", warnIfUnsaved);
   }, []);
 
 
@@ -256,12 +314,50 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     if (!payload || Object.keys(payload).length === 0) {
       return;
     }
-    const token = await requireToken();
-    const updated = await updateEnvelopeField(token, id, fieldId, payload);
-    setFields((current) => current.map((field) => (field.id === fieldId ? updated : field)));
+    const save = (async () => {
+      const token = await requireToken();
+      const updated = await updateEnvelopeField(token, id, fieldId, payload);
+      // Keep edits made while this save was in flight; they go out with the next save.
+      const stillPending = pendingPatches.current.get(fieldId) ?? {};
+      setFields((current) => current.map((field) => (field.id === fieldId ? { ...updated, ...stillPending } : field)));
+    })();
+    inFlightSaves.current.add(save);
+    try {
+      await save;
+    } catch (caught) {
+      // The server did not take the change: reload fields so the page shows what is really saved.
+      void fieldsQuery.refetch().then((result) => {
+        if (result.data) {
+          const serverField = result.data.find((field) => field.id === fieldId);
+          setFields((current) => current.map((field) => (field.id === fieldId && serverField ? serverField : field)));
+        }
+      });
+      throw caught;
+    } finally {
+      inFlightSaves.current.delete(save);
+    }
   };
 
-  const schedulePatch = (fieldId: string, updates: Partial<EnvelopeField>) => {
+  const flushAll = async () => {
+    await Promise.all([...pendingPatches.current.keys()].map((fieldId) => flushField(fieldId)));
+    await Promise.allSettled([...inFlightSaves.current]);
+  };
+
+  useEffect(() => {
+    flushAllRef.current = flushAll;
+  });
+
+  // Saves everything, then navigates; on a failed save it stays and shows the error.
+  const leaveTo = async (href: string) => {
+    try {
+      await flushAll();
+      router.push(href);
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.message : t("saveError"));
+    }
+  };
+
+  const schedulePatch = (fieldId: string, updates: FieldPatch) => {
     const current = pendingPatches.current.get(fieldId) ?? {};
     pendingPatches.current.set(fieldId, { ...current, ...updates });
     const existing = patchTimers.current.get(fieldId);
@@ -276,6 +372,97 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     patchTimers.current.set(fieldId, timer);
   };
 
+  const cancelPendingPatch = (fieldId: string) => {
+    const timer = patchTimers.current.get(fieldId);
+    if (timer) {
+      window.clearTimeout(timer);
+      patchTimers.current.delete(fieldId);
+    }
+    pendingPatches.current.delete(fieldId);
+  };
+
+  const refreshFieldQueries = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["envelope-fields", id] }),
+      queryClient.invalidateQueries({ queryKey: ["envelope-review", id] }),
+    ]);
+
+  const createFieldRemote = async (snapshot: FieldSnapshot) => {
+    const token = await requireToken();
+    const created = await createEnvelopeField(token, id, {
+      ...snapshot,
+      ...clampPlacement(snapshot.x, snapshot.y, snapshot.width, snapshot.height),
+      label: snapshot.label ?? "",
+      options: snapshot.type === "dropdown" || snapshot.type === "radio" ? (snapshot.options?.length ? snapshot.options : DEFAULT_CHOICE_OPTIONS) : undefined,
+    });
+    setFields((current) => [...current, created]);
+    return created;
+  };
+
+  const deleteFieldsRemote = async (fieldIds: string[]) => {
+    if (fieldIds.length === 0) return;
+    const token = await requireToken();
+    fieldIds.forEach(cancelPendingPatch);
+    await Promise.all(fieldIds.map((fieldId) => deleteEnvelopeField(token, id, fieldId)));
+    setFields((current) => current.filter((field) => !fieldIds.includes(field.id)));
+    setSelectedFieldId((current) => (current && fieldIds.includes(current) ? null : current));
+    setMultiSelectedIds((current) => current.filter((fieldId) => !fieldIds.includes(fieldId)));
+  };
+
+  // Records that these fields now exist, so undo removes them and redo brings them back.
+  const recordCreated = (created: EnvelopeField[], label: string) => {
+    const items = created.map((field) => ({ id: field.id, snapshot: snapshotOf(field) }));
+    history.record({
+      label,
+      undo: async () => {
+        await deleteFieldsRemote(items.map((item) => history.resolveId(item.id)));
+        await refreshFieldQueries();
+      },
+      redo: async () => {
+        for (const item of items) {
+          const again = await createFieldRemote(item.snapshot);
+          history.remapId(item.id, again.id);
+        }
+        await refreshFieldQueries();
+      },
+    });
+  };
+
+  const applyPatches = (patches: Map<string, FieldPatch>) => {
+    setFields((current) => current.map((field) => (patches.has(field.id) ? { ...field, ...patches.get(field.id) } : field)));
+    for (const [fieldId, patch] of patches) {
+      schedulePatch(fieldId, patch);
+    }
+  };
+
+  const resolvePatches = (patches: Map<string, FieldPatch>) =>
+    new Map([...patches].map(([fieldId, patch]) => [history.resolveId(fieldId), patch] as const));
+
+  const recordPatches = (label: string, before: Map<string, FieldPatch>, after: Map<string, FieldPatch>, mergeKey?: string) => {
+    history.record({
+      label,
+      mergeKey,
+      undo: () => applyPatches(resolvePatches(before)),
+      redo: () => applyPatches(resolvePatches(after)),
+    });
+  };
+
+  // Applies a change to existing fields and makes it undoable.
+  const changeFields = (label: string, patches: Map<string, FieldPatch>, mergeKey?: string) => {
+    if (!isDraft || patches.size === 0) return;
+    const before = new Map<string, FieldPatch>();
+    for (const [fieldId, patch] of patches) {
+      const field = fields.find((item) => item.id === fieldId);
+      if (field) {
+        before.set(fieldId, pickPatch(field, Object.keys(patch) as Array<keyof FieldPatch>));
+      }
+    }
+    applyPatches(patches);
+    recordPatches(label, before, patches, mergeKey);
+  };
+
+  const fieldTypeLabel = (type: FieldType) => fieldTypes.find((field) => field.type === type)?.label ?? type;
+
   const persistNewField = async (input: {
     type: FieldType;
     x: number;
@@ -284,6 +471,9 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     height: number;
     label: string;
     options?: string[];
+    recipientId?: string;
+    page?: number;
+    required?: boolean;
   }) => {
     if (!selectedDocument || !activeRecipient || !isDraft) {
       return;
@@ -291,21 +481,23 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     setIsBusy(true);
     setError(null);
     try {
-      const token = await requireToken();
-      const created = await createEnvelopeField(token, id, {
+      const created = await createFieldRemote({
         documentId: selectedDocument.id,
-        recipientId: activeRecipient.id,
+        recipientId: input.recipientId ?? activeRecipient.id,
         type: input.type,
-        page: currentPage,
-        ...clampPlacement(input.x, input.y, input.width, input.height),
+        page: input.page ?? currentPage,
+        x: input.x,
+        y: input.y,
+        width: input.width,
+        height: input.height,
         label: input.label,
-        required: true,
-        options: input.type === "dropdown" || input.type === "radio" ? (input.options?.length ? input.options : DEFAULT_CHOICE_OPTIONS) : undefined,
+        required: input.required ?? input.type !== "checkbox",
+        options: input.options,
       });
-      setFields((current) => [...current, created]);
       setSelectedFieldId(created.id);
-      await queryClient.invalidateQueries({ queryKey: ["envelope-fields", id] });
-      await queryClient.invalidateQueries({ queryKey: ["envelope-review", id] });
+      setMultiSelectedIds([created.id]);
+      recordCreated([created], `Add ${fieldTypeLabel(input.type)}`);
+      await refreshFieldQueries();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : t("saveError"));
     } finally {
@@ -313,17 +505,13 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     }
   };
 
-  const handleAddField = (type: FieldType) => {
-    const size = defaultSizes[type];
-    const count = fields.length;
-    void persistNewField({
-      type,
-      x: 8 + (count % 4) * 12,
-      y: 18 + (count % 5) * 10,
-      width: size.width,
-      height: size.height,
-      label: `${activeRecipient?.name ?? ""} ${fieldTypes.find((field) => field.type === type)?.label ?? type}`.trim(),
-    });
+  const newFieldLabel = (type: FieldType) => fieldTypeLabel(type);
+
+  const handlePlaceField = (type: FieldType, placement: { x: number; y: number; width: number; height: number }, keepPlacing: boolean) => {
+    if (!keepPlacing) {
+      setPlacingType(null);
+    }
+    void persistNewField({ type, ...placement, label: newFieldLabel(type) });
   };
 
   const handleDocumentDrop = (event: React.DragEvent<HTMLDivElement>) => {
@@ -335,9 +523,9 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     if (!payload) {
       return;
     }
-    let data: { kind: "new" | "existing"; type?: FieldType; id?: string };
+    let data: { kind: "new"; type?: FieldType };
     try {
-      data = JSON.parse(payload) as { kind: "new" | "existing"; type?: FieldType; id?: string };
+      data = JSON.parse(payload) as { kind: "new"; type?: FieldType };
     } catch {
       return;
     }
@@ -346,59 +534,48 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     const pointerY = ((event.clientY - rect.top) / rect.height) * 100;
     const place = (width: number, height: number) => clampPlacement(pointerX - width / 2, pointerY - height / 2, width, height);
 
-    if (data.kind === "existing" && data.id) {
-      const field = fields.find((item) => item.id === data.id);
-      if (!field) {
-        return;
-      }
-      const next = { page: currentPage, ...place(field.width, field.height) };
-      setFields((current) => current.map((item) => (item.id === data.id ? { ...item, ...next } : item)));
-      setSelectedFieldId(data.id);
-      schedulePatch(data.id, next);
-      return;
-    }
-
     if (data.kind === "new" && data.type) {
       const size = defaultSizes[data.type];
-      const next = place(size.width, size.height);
-      void persistNewField({
-        type: data.type,
-        ...next,
-        label: `${activeRecipient?.name ?? ""} ${fieldTypes.find((field) => field.type === data.type)?.label ?? data.type}`.trim(),
-      });
+      setPlacingType(null);
+      void persistNewField({ type: data.type, ...place(size.width, size.height), label: newFieldLabel(data.type) });
     }
   };
 
-  const handleUpdateSelectedField = (updates: Partial<EnvelopeField>) => {
+  const handleUpdateSelectedField = (updates: FieldPatch) => {
     if (!selectedFieldId || !isDraft) {
       return;
     }
-    setFields((current) => current.map((field) => (field.id === selectedFieldId ? { ...field, ...updates } : field)));
-    schedulePatch(selectedFieldId, updates);
+    changeFields("Edit field", new Map([[selectedFieldId, updates]]), `edit:${selectedFieldId}:${Object.keys(updates).join(",")}`);
   };
 
-  const handleDeleteSelectedField = async (fieldId: string) => {
-    if (!isDraft) {
+  const handleDeleteFields = async (fieldIds: string[]) => {
+    if (!isDraft || fieldIds.length === 0) {
       return;
     }
+    const items = fields.filter((field) => fieldIds.includes(field.id)).map((field) => ({ id: field.id, snapshot: snapshotOf(field) }));
     setIsBusy(true);
     setError(null);
     try {
-      const token = await requireToken();
-      const timer = patchTimers.current.get(fieldId);
-      if (timer) {
-        window.clearTimeout(timer);
-        patchTimers.current.delete(fieldId);
-      }
-      pendingPatches.current.delete(fieldId);
-      await deleteEnvelopeField(token, id, fieldId);
-      setFields((current) => current.filter((field) => field.id !== fieldId));
-      if (selectedFieldId === fieldId) {
-        setSelectedFieldId(null);
-      }
-      setMultiSelectedIds((current) => current.filter((fid) => fid !== fieldId));
-      await queryClient.invalidateQueries({ queryKey: ["envelope-fields", id] });
-      await queryClient.invalidateQueries({ queryKey: ["envelope-review", id] });
+      await deleteFieldsRemote(fieldIds);
+      await refreshFieldQueries();
+      history.record({
+        label: items.length > 1 ? `Delete ${items.length} fields` : "Delete field",
+        undo: async () => {
+          const restored: string[] = [];
+          for (const item of items) {
+            const again = await createFieldRemote(item.snapshot);
+            history.remapId(item.id, again.id);
+            restored.push(again.id);
+          }
+          setMultiSelectedIds(restored);
+          setSelectedFieldId(restored.length === 1 ? restored[0] : null);
+          await refreshFieldQueries();
+        },
+        redo: async () => {
+          await deleteFieldsRemote(items.map((item) => history.resolveId(item.id)));
+          await refreshFieldQueries();
+        },
+      });
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : t("saveError"));
     } finally {
@@ -406,76 +583,25 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     }
   };
 
-  const handleDuplicateField = (fieldId: string) => {
-    const field = fields.find((f) => f.id === fieldId);
-    if (!field) return;
-    void persistNewField({
-      type: field.type,
-      x: Math.min(75, field.x + 2),
-      y: Math.min(85, field.y + 3),
-      width: field.width,
-      height: field.height,
-      label: field.label ?? "",
-      options: field.options,
-    });
-  };
+  const handleDeleteSelectedField = (fieldId: string) => handleDeleteFields([fieldId]);
+  const handleBulkDelete = () => handleDeleteFields([...multiSelectedIds]);
 
-  const handleBulkDelete = async () => {
-    if (multiSelectedIds.length === 0 || !isDraft) return;
-    const ids = [...multiSelectedIds];
-    setIsBusy(true);
-    setError(null);
-    try {
-      const token = await requireToken();
-      for (const fieldId of ids) {
-        const timer = patchTimers.current.get(fieldId);
-        if (timer) {
-          window.clearTimeout(timer);
-          patchTimers.current.delete(fieldId);
-        }
-        pendingPatches.current.delete(fieldId);
-      }
-      await Promise.all(ids.map((fieldId) => deleteEnvelopeField(token, id, fieldId)));
-      setFields((current) => current.filter((field) => !ids.includes(field.id)));
-      setMultiSelectedIds([]);
-      setSelectedFieldId(null);
-      await queryClient.invalidateQueries({ queryKey: ["envelope-fields", id] });
-      await queryClient.invalidateQueries({ queryKey: ["envelope-review", id] });
-    } catch (caught) {
-      setError(caught instanceof ApiError ? caught.message : t("saveError"));
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleBulkDuplicate = async () => {
-    if (multiSelectedIds.length < 2 || !isDraft) return;
-    const sources = fields.filter((field) => multiSelectedIds.includes(field.id));
+  const handleDuplicateFields = async (fieldIds: string[]) => {
+    if (!isDraft) return;
+    const sources = fields.filter((field) => fieldIds.includes(field.id));
     if (sources.length === 0) return;
     setIsBusy(true);
     setError(null);
     try {
-      const token = await requireToken();
       const created: EnvelopeField[] = [];
       for (const field of sources) {
-        const placement = clampPlacement(field.x + 2, field.y + 3, field.width, field.height);
-        const newField = await createEnvelopeField(token, id, {
-          documentId: field.documentId,
-          recipientId: field.recipientId,
-          type: field.type,
-          page: field.page,
-          ...placement,
-          label: field.label ?? "",
-          required: field.required,
-          options: field.options,
-        });
-        created.push(newField);
+        // Keep the copy on the source's page, document and recipient.
+        created.push(await createFieldRemote({ ...snapshotOf(field), x: field.x + 2, y: field.y + 3 }));
       }
-      setFields((current) => [...current, ...created]);
       setMultiSelectedIds(created.map((field) => field.id));
       setSelectedFieldId(created.length === 1 ? created[0].id : null);
-      await queryClient.invalidateQueries({ queryKey: ["envelope-fields", id] });
-      await queryClient.invalidateQueries({ queryKey: ["envelope-review", id] });
+      recordCreated(created, created.length > 1 ? `Duplicate ${created.length} fields` : "Duplicate field");
+      await refreshFieldQueries();
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : t("saveError"));
     } finally {
@@ -483,12 +609,22 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     }
   };
 
+  const handleDuplicateField = (fieldId: string) => void handleDuplicateFields([fieldId]);
+  const handleBulkDuplicate = () => handleDuplicateFields([...multiSelectedIds]);
+
   const handleBulkReassign = (recipientId: string) => {
     if (multiSelectedIds.length === 0 || !isDraft) return;
-    setFields((current) => current.map((field) => (multiSelectedIds.includes(field.id) ? { ...field, recipientId } : field)));
-    for (const fieldId of multiSelectedIds) {
-      schedulePatch(fieldId, { recipientId });
+    changeFields("Reassign fields", new Map(multiSelectedIds.map((fieldId) => [fieldId, { recipientId }] as const)));
+  };
+
+  const handleNudge = (dx: number, dy: number) => {
+    const ids = multiSelectedIds.length > 0 ? multiSelectedIds : selectedFieldId ? [selectedFieldId] : [];
+    const patches = new Map<string, FieldPatch>();
+    for (const field of fields.filter((item) => ids.includes(item.id))) {
+      const next = clampPlacement(field.x + dx, field.y + dy, field.width, field.height);
+      patches.set(field.id, { x: next.x, y: next.y });
     }
+    changeFields(ids.length > 1 ? "Move fields" : "Move field", patches, `nudge:${ids.join(",")}`);
   };
 
   const handleAlign = (mode: "left" | "right" | "centerX" | "top" | "bottom" | "centerY") => {
@@ -502,7 +638,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     const centerX = (minX + maxRight) / 2;
     const centerY = (minY + maxBottom) / 2;
 
-    const updates = new Map<string, { x: number; y: number }>();
+    const updates = new Map<string, FieldPatch>();
     for (const field of selected) {
       let nextX = field.x;
       let nextY = field.y;
@@ -515,10 +651,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
       const placed = clampPlacement(nextX, nextY, field.width, field.height);
       updates.set(field.id, { x: placed.x, y: placed.y });
     }
-    setFields((current) => current.map((field) => (updates.has(field.id) ? { ...field, ...updates.get(field.id)! } : field)));
-    for (const [fieldId, patch] of updates) {
-      schedulePatch(fieldId, patch);
-    }
+    changeFields("Align fields", updates);
   };
 
   const handleCanvasPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -640,10 +773,15 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
         justDraggedRef.current = true;
         const deltaXPercent = ((pointerEvent.clientX - startPointerX) / rect.width) * 100;
         const deltaYPercent = ((pointerEvent.clientY - startPointerY) / rect.height) * 100;
+        const before = new Map<string, FieldPatch>();
+        const after = new Map<string, FieldPatch>();
         for (const [fieldId, start] of startPositions) {
           const finalPlacement = clampPlacement(start.x + deltaXPercent, start.y + deltaYPercent, start.width, start.height);
           schedulePatch(fieldId, { x: finalPlacement.x, y: finalPlacement.y });
+          before.set(fieldId, { x: start.x, y: start.y });
+          after.set(fieldId, { x: finalPlacement.x, y: finalPlacement.y });
         }
+        recordPatches(startPositions.size > 1 ? "Move fields" : "Move field", before, after);
       }
     };
 
@@ -651,42 +789,54 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     window.addEventListener("pointerup", onPointerUp, { once: true });
   };
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (!isDraft) return;
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable ||
-          target.getAttribute("role") === "combobox")
-      ) {
-        return;
-      }
-      if (event.key === "Delete" || event.key === "Backspace") {
-        if (multiSelectedIds.length > 1) {
-          event.preventDefault();
-          void handleBulkDelete();
-        } else if (selectedFieldId) {
-          event.preventDefault();
-          void handleDeleteSelectedField(selectedFieldId);
-        }
-      } else if (event.key === "Escape") {
+  const handleEditorKeyDown = (event: KeyboardEvent) => {
+    if (!isDraft || activeTab === "preview" || isTypingTarget(event.target)) return;
+    if (handleUndoShortcut(event, { undo: () => void history.undo(), redo: () => void history.redo() })) return;
+    const mod = event.ctrlKey || event.metaKey;
+    const hasSelection = multiSelectedIds.length > 0 || Boolean(selectedFieldId);
+    if (event.key === "Escape") {
+      if (placingType) {
+        setPlacingType(null);
+      } else {
         setSelectedFieldId(null);
         setMultiSelectedIds([]);
       }
-    };
+    } else if (event.key === "Delete" || event.key === "Backspace") {
+      if (multiSelectedIds.length > 1) {
+        event.preventDefault();
+        void handleBulkDelete();
+      } else if (selectedFieldId) {
+        event.preventDefault();
+        void handleDeleteSelectedField(selectedFieldId);
+      }
+    } else if (mod && event.key.toLowerCase() === "d" && hasSelection) {
+      event.preventDefault();
+      void handleDuplicateFields(multiSelectedIds.length > 0 ? [...multiSelectedIds] : [selectedFieldId!]);
+    } else if (event.key.startsWith("Arrow") && hasSelection) {
+      event.preventDefault();
+      const step = event.shiftKey ? 2 : 0.5;
+      const dx = event.key === "ArrowLeft" ? -step : event.key === "ArrowRight" ? step : 0;
+      const dy = event.key === "ArrowUp" ? -step : event.key === "ArrowDown" ? step : 0;
+      handleNudge(dx, dy);
+    }
+  };
 
+  // Re-point the ref after each render so the window listener always sees fresh state.
+  useEffect(() => {
+    keyHandlerRef.current = handleEditorKeyDown;
+  });
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => keyHandlerRef.current(event);
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedFieldId, multiSelectedIds, isDraft]);
+  }, []);
 
   const handleContinueToSend = async () => {
     setIsBusy(true);
     setError(null);
     try {
-      await Promise.all([...pendingPatches.current.keys()].map((fieldId) => flushField(fieldId)));
+      await flushAll();
       if (selfFlow) {
         const recipient = recipients.find((item) => item.role === "signer") ?? recipients[0];
         if (!recipient) throw new Error("Add yourself as the signer before continuing.");
@@ -704,6 +854,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
   const handleDuplicate = async () => {
     setIsBusy(true);
     try {
+      await flushAll();
       const token = await requireToken();
       const duplicated = await duplicateEnvelope(token, id);
       router.push(`/envelopes/${duplicated.id}/editor`);
@@ -717,6 +868,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
     setIsBusy(true);
     setError(null);
     try {
+      await flushAll();
       const token = await requireToken();
       await saveEnvelopeAsTemplate(token, id);
       await queryClient.invalidateQueries({ queryKey: ["envelopes", "templates"] });
@@ -743,6 +895,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
 
   const handleDownloadPdf = async () => {
     try {
+      await flushAll();
       const token = await requireToken();
       const res = await fetch(`${platformApiUrl}/v1/envelopes/${id}/documents/${selectedDocument.id}/download`, {
         headers: { Authorization: `Bearer ${token}`, ...workspaceHeaders() },
@@ -775,7 +928,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
   if (envelopeQuery.error || documentsQuery.error || recipientsQuery.error || fieldsQuery.error) {
     const notFound = envelopeQuery.error instanceof ApiError && envelopeQuery.error.status === 404;
     return (
-      <div className="grid h-[calc(100dvh-4.5rem)] place-items-center bg-surface-subtle px-6">
+      <div className="grid h-full min-h-0 place-items-center bg-surface-subtle px-6">
         <div className="max-w-md rounded-3xl border bg-background p-6 text-center shadow-sm">
           <p className="font-semibold">{notFound ? t("notFound") : t("loadError")}</p>
           <Button asChild className="mt-4">
@@ -788,7 +941,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
 
   if (envelopeQuery.isLoading || documentsQuery.isLoading || recipientsQuery.isLoading || fieldsQuery.isLoading || !hydrated || !envelope) {
     return (
-      <div className="grid h-[calc(100dvh-4.5rem)] place-items-center bg-surface-subtle">
+      <div className="grid h-full min-h-0 place-items-center bg-surface-subtle">
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="size-4 animate-spin" />
           {t("loading")}
@@ -799,7 +952,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
 
   if (!selectedDocument) {
     return (
-      <div className="grid h-[calc(100dvh-4.5rem)] place-items-center bg-surface-subtle px-6">
+      <div className="grid h-full min-h-0 place-items-center bg-surface-subtle px-6">
         <div className="max-w-md rounded-3xl border bg-background p-6 text-center shadow-sm">
           <p className="font-semibold">{t("noDocuments")}</p>
           <Button asChild className="mt-4">
@@ -812,7 +965,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
 
   if (recipients.length === 0) {
     return (
-      <div className="grid h-[calc(100dvh-4.5rem)] place-items-center bg-surface-subtle px-6">
+      <div className="grid h-full min-h-0 place-items-center bg-surface-subtle px-6">
         <div className="max-w-md rounded-3xl border bg-background p-6 text-center shadow-sm">
           <p className="font-semibold">{t("noRecipients")}</p>
           <Button asChild className="mt-4">
@@ -826,17 +979,20 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
   const visibleFields = fields.filter((field) => field.documentId === selectedDocument.id && field.page === currentPage);
 
   return (
-    <div className="flex h-[calc(100dvh-4.5rem)] flex-col overflow-hidden bg-surface-subtle">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface-subtle">
       {/* Top Header Bar Matching Screenshot */}
       <header className="flex h-14 shrink-0 items-center justify-between border-b bg-background px-4 shadow-2xs sm:px-6">
         {/* Left: Document Title + Status */}
         <div className="flex min-w-0 items-center gap-3">
-          <Link
-            href="/envelopes"
+          <button
+            type="button"
+            onClick={() => void leaveTo("/envelopes")}
+            aria-label="Back to documents"
+            title="Back to documents"
             className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground transition hover:text-foreground"
           >
             <ArrowLeft className="size-3.5 rtl:rotate-180" />
-          </Link>
+          </button>
 
           <span className="hidden h-4 w-px bg-border sm:block" />
 
@@ -852,10 +1008,36 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
 
         {/* Center: Pager & Zoom controls */}
         <div className="hidden md:flex items-center gap-2">
+          {isDraft && (
+            <div className="flex items-center gap-0.5 rounded-xl border bg-card px-1 py-0.5 shadow-2xs">
+              <button
+                type="button"
+                onClick={() => void history.undo()}
+                disabled={!history.canUndo}
+                className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition hover:bg-muted disabled:opacity-40 disabled:hover:bg-transparent"
+                title={history.undoLabel ? `Undo ${history.undoLabel} (Ctrl+Z)` : "Undo (Ctrl+Z)"}
+                aria-label="Undo"
+              >
+                {history.busy ? <Loader2 className="size-3.5 animate-spin" /> : <Undo2 className="size-3.5" />}
+                <span className="hidden lg:inline">Undo</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void history.redo()}
+                disabled={!history.canRedo}
+                className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition hover:bg-muted disabled:opacity-40 disabled:hover:bg-transparent"
+                title={history.redoLabel ? `Redo ${history.redoLabel} (Ctrl+Shift+Z)` : "Redo (Ctrl+Shift+Z)"}
+                aria-label="Redo"
+              >
+                <Redo2 className="size-3.5" />
+                <span className="hidden lg:inline">Redo</span>
+              </button>
+            </div>
+          )}
           <div className="flex items-center gap-1 rounded-xl border bg-card px-2 py-1 text-xs font-medium shadow-2xs">
             <button
               type="button"
-              onClick={() => setZoomLevel((value) => Math.max(75, value - 15))}
+              onClick={() => setZoomLevel((value) => Math.max(50, value - 25))}
               className="p-1 transition hover:text-primary"
               title={t("zoom")}
             >
@@ -864,11 +1046,22 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
             <span className="min-w-10 text-center font-mono">{zoomLevel}%</span>
             <button
               type="button"
-              onClick={() => setZoomLevel((value) => Math.min(150, value + 15))}
+              onClick={() => setZoomLevel((value) => Math.min(200, value + 25))}
               className="p-1 transition hover:text-primary"
               title={t("zoom")}
             >
               <Plus className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const available = (canvasRef.current?.clientWidth ?? 728) - 48;
+                setZoomLevel(Math.max(50, Math.min(200, Math.round((available / 680) * 100))));
+              }}
+              className="rounded-md px-1.5 py-0.5 text-[11px] font-semibold transition hover:bg-muted hover:text-primary"
+              title="Fit page to width"
+            >
+              Fit
             </button>
           </div>
           <PdfPager
@@ -901,22 +1094,53 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
             )}
           </Button>
 
-          {/* Settings Icon Button */}
-          <Button
-            type="button"
-            variant="outline"
-            size="icon"
-            onClick={() => setIsSettingsOpen(true)}
-            className="size-9 rounded-xl text-muted-foreground hover:text-foreground"
-            title="Document Settings"
-          >
-            <Settings className="size-4" />
-          </Button>
+          {/* Document actions */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                className="size-9 rounded-xl text-muted-foreground hover:text-foreground"
+                title="More actions"
+                aria-label="More actions"
+              >
+                <MoreHorizontal className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-52">
+              <DropdownMenuItem onSelect={() => setIsSettingsOpen(true)}>
+                <Settings className="size-3.5" />
+                Document settings
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => void handleDuplicate()}>
+                <Copy className="size-3.5" />
+                Duplicate document
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setIsSaveTemplateOpen(true)}>
+                <Sparkles className="size-3.5" />
+                Save as template
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => void handleDownloadPdf()}>
+                <Download className="size-3.5" />
+                Download PDF
+              </DropdownMenuItem>
+              {isDraft && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={() => setIsDeleteOpen(true)} className="text-destructive focus:text-destructive">
+                    <Trash2 className="size-3.5" />
+                    Delete document
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
 
           {/* Send Document Primary CTA */}
           <Button
             onClick={() => void handleContinueToSend()}
-            disabled={isBusy}
+            disabled={isBusy || history.busy}
             className="h-9 gap-2 rounded-xl text-xs font-semibold bg-[#a3e635] hover:bg-[#84cc16] text-black shadow-xs"
           >
             {isBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
@@ -943,9 +1167,10 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
 
             {/* Step Navigation Cards */}
             <div className="space-y-2">
-              <Link
-                href={`/envelopes/${id}/recipients`}
-                className="flex items-center gap-3 rounded-2xl border border-transparent p-3 text-start transition hover:bg-surface-subtle group"
+              <button
+                type="button"
+                onClick={() => void leaveTo(`/envelopes/${id}/recipients`)}
+                className="flex w-full items-center gap-3 rounded-2xl border border-transparent p-3 text-start transition hover:bg-surface-subtle group"
               >
                 <span className="grid size-9 place-items-center rounded-xl bg-surface-subtle text-muted-foreground group-hover:text-foreground">
                   <Users className="size-4" />
@@ -954,7 +1179,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                   <p className="text-xs font-bold text-foreground">Document & Recipients</p>
                   <p className="text-[10px] text-muted-foreground">Upload documents and add recipients</p>
                 </div>
-              </Link>
+              </button>
 
               <button
                 type="button"
@@ -1067,6 +1292,10 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                   <Label className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
                     Form Fields
                   </Label>
+                  <p className="mt-1 flex items-start gap-1.5 text-[10px] leading-4 text-muted-foreground">
+                    <MousePointerClick className="mt-0.5 size-3 shrink-0" />
+                    Pick a field, then click on the page where it goes. Shift+click to place several.
+                  </p>
                   <div className="mt-2 grid grid-cols-2 gap-1.5">
                     {fieldTypes.map(({ icon: Icon, label, type }) => (
                       <button
@@ -1075,11 +1304,16 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                         draggable={isDraft}
                         disabled={!isDraft}
                         onDragStart={(event) => {
-                          event.dataTransfer.effectAllowed = "copy";
+                          event.dataTransfer.effectAllowed = "copyMove";
                           event.dataTransfer.setData("application/x-yoursign-field", JSON.stringify({ kind: "new", type }));
                         }}
-                        onClick={() => handleAddField(type)}
-                        className="group flex cursor-grab flex-col items-center justify-center gap-1 rounded-xl border bg-background p-2.5 text-center shadow-2xs transition hover:border-primary/50 hover:bg-primary/5 active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-50"
+                        onClick={() => setPlacingType((current) => (current === type ? null : type))}
+                        aria-pressed={placingType === type}
+                        title={`Click, then click on the page to place a ${label} field (or drag it onto the page)`}
+                        className={cn(
+                          "group flex cursor-grab flex-col items-center justify-center gap-1 rounded-xl border bg-background p-2.5 text-center shadow-2xs transition hover:border-primary/50 hover:bg-primary/5 active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-50",
+                          placingType === type && "border-primary bg-primary/10 ring-2 ring-primary/40",
+                        )}
                       >
                         <span
                           className="grid size-7 place-items-center rounded-lg text-white shadow-2xs transition group-hover:scale-105"
@@ -1141,6 +1375,35 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                         onChange={(event) => handleUpdateSelectedField({ label: event.target.value })}
                       />
                     </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <Label className="text-[10px] text-muted-foreground">Page</Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={pageCount}
+                        className="h-7 w-20 bg-background text-xs"
+                        value={selectedField.page}
+                        disabled={!isDraft}
+                        onChange={(event) => {
+                          const page = Math.round(Number(event.target.value));
+                          if (!Number.isFinite(page) || page < 1 || page > pageCount || page === selectedField.page) return;
+                          changeFields("Move field to page", new Map([[selectedField.id, { page }]]));
+                          setCurrentPage(page);
+                        }}
+                      />
+                    </div>
+
+                    <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border bg-background px-2.5 py-1.5">
+                      <span className="text-[11px] font-medium text-foreground">Required</span>
+                      <input
+                        type="checkbox"
+                        className="size-3.5 accent-primary"
+                        checked={selectedField.required}
+                        disabled={!isDraft}
+                        onChange={(event) => handleUpdateSelectedField({ required: event.target.checked })}
+                      />
+                    </label>
 
                     {(selectedField.type === "dropdown" || selectedField.type === "radio") && (
                       <div className="space-y-1.5">
@@ -1205,80 +1468,10 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
             )}
           </div>
 
-          {/* Quick Actions List Matching Screenshot */}
-          <div className="border-t pt-4 space-y-1 text-xs">
-            <p className="px-2 pb-1 text-[11px] font-bold text-muted-foreground uppercase tracking-wider">
-              Quick Actions
-            </p>
-
-            <button
-              type="button"
-              onClick={() => setIsSettingsOpen(true)}
-              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-muted-foreground hover:bg-surface-subtle hover:text-foreground transition text-left"
-            >
-              <Settings className="size-3.5 text-muted-foreground" />
-              <span>Document Settings</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleContinueToSend()}
-              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-muted-foreground hover:bg-surface-subtle hover:text-foreground transition text-left"
-            >
-              <Send className="size-3.5 text-muted-foreground" />
-              <span>Send Document</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleDuplicate()}
-              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-muted-foreground hover:bg-surface-subtle hover:text-foreground transition text-left"
-            >
-              <Copy className="size-3.5 text-muted-foreground" />
-              <span>Duplicate Document</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsSaveTemplateOpen(true)}
-              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-muted-foreground hover:bg-surface-subtle hover:text-foreground transition text-left"
-            >
-              <Sparkles className="size-3.5 text-muted-foreground" />
-              <span>Save as Template</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleDownloadPdf()}
-              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-muted-foreground hover:bg-surface-subtle hover:text-foreground transition text-left"
-            >
-              <Download className="size-3.5 text-muted-foreground" />
-              <span>Download PDF</span>
-            </button>
-
-            {isDraft && (
-              <button
-                type="button"
-                onClick={() => setIsDeleteOpen(true)}
-                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-rose-500 hover:bg-rose-500/10 transition text-left"
-              >
-                <Trash2 className="size-3.5 text-rose-500" />
-                <span>Delete Document</span>
-              </button>
-            )}
-
-            <Link
-              href="/envelopes"
-              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-muted-foreground hover:bg-surface-subtle hover:text-foreground transition text-left"
-            >
-              <ArrowLeft className="size-3.5 text-muted-foreground rtl:rotate-180" />
-              <span>Return to documents</span>
-            </Link>
-          </div>
         </aside>
 
         {/* Center Main Canvas Area */}
-        <main className="flex flex-1 flex-col items-center overflow-auto bg-slate-200/50 p-6 dark:bg-slate-900/50">
+        <main ref={canvasRef} className="flex min-w-0 flex-1 flex-col items-center-safe overflow-auto bg-slate-200/50 p-6 dark:bg-slate-900/50">
           {/* Document Header Pill Tabs */}
           <div className="flex items-center gap-2 mb-4">
             {documents.map((doc, i) => (
@@ -1392,6 +1585,21 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
             </div>
           )}
 
+          {activeTab === "fields" && placingType && (
+            // Zero-height sticky holder: the hint floats over the page instead of pushing it down,
+            // so a field lands exactly where the user had already aimed.
+            <div className="pointer-events-none sticky top-2 z-40 h-0 w-full max-w-[680px]">
+            <div className="pointer-events-auto absolute inset-x-0 top-0 flex items-center justify-between gap-2 rounded-2xl border border-primary/40 bg-card/95 px-3 py-2 text-xs shadow-md backdrop-blur-sm">
+              <span>
+                Click on the page to place <strong>{fieldTypeLabel(placingType)}</strong> for {activeRecipient.name}. Shift+click to keep placing.
+              </span>
+              <Button size="sm" variant="ghost" className="h-7 rounded-lg text-xs" onClick={() => setPlacingType(null)}>
+                Cancel (Esc)
+              </Button>
+            </div>
+            </div>
+          )}
+
           {/* PDF Page Canvas */}
           <PdfPage
             src={documentFilePath(id, selectedDocument.id)}
@@ -1402,13 +1610,22 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
             <div
               onDragOver={(event) => {
                 event.preventDefault();
-                event.dataTransfer.dropEffect = [...event.dataTransfer.types].includes("application/x-yoursign-field") ? "move" : "none";
+                event.dataTransfer.dropEffect = [...event.dataTransfer.types].includes("application/x-yoursign-field") ? "copy" : "none";
               }}
               onDrop={handleDocumentDrop}
               onPointerDown={handleCanvasPointerDown}
               data-field-overlay
               className="absolute inset-0"
             >
+              {activeTab === "fields" && isDraft && placingType ? (
+                <FieldPlacementLayer
+                  size={defaultSizes[placingType]}
+                  label={fieldTypeLabel(placingType)}
+                  color={recipientStyle(recipientIndex(activeRecipient.id)).color}
+                  onPlace={(placement, { keepPlacing }) => handlePlaceField(placingType, placement, keepPlacing)}
+                  onCancel={() => setPlacingType(null)}
+                />
+              ) : null}
               {marqueeRect ? (
                 <div
                   className="absolute z-40 rounded-sm border-2 border-primary/70 bg-primary/10 pointer-events-none"
@@ -1475,7 +1692,7 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                       height: `${field.height}%`,
                     }}
                     className={cn(
-                      "absolute flex items-center justify-between rounded-[4px] border-2 bg-white/95 dark:bg-card/95 font-sans transition-shadow select-none",
+                      "absolute flex items-center justify-between rounded-[3px] border-[1.5px] bg-white/95 dark:bg-card/95 font-sans transition-shadow select-none [container-type:size]",
                       isDraft ? "cursor-move" : "cursor-default",
                       isSelected
                         ? "z-30 shadow-md ring-2 ring-primary ring-offset-1"
@@ -1484,31 +1701,18 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                     )}
                   >
                     {/* Content inside field: crisp, clean typography without overlapping */}
-                    <div className="flex h-full w-full items-center justify-between gap-1.5 px-2 py-0.5 overflow-hidden pointer-events-none">
-                      <div className="flex min-w-0 items-center gap-1.5 flex-1">
-                        <span
-                          className="grid size-5 shrink-0 place-items-center rounded-[2px] text-white shadow-2xs"
-                          style={{ backgroundColor: rec.color }}
-                        >
-                          <FieldIcon className="size-3" />
+                    <div
+                      className="pointer-events-none flex h-full w-full items-center gap-[0.35em] overflow-hidden px-[0.4em] text-[clamp(7px,62cqh,13px)]"
+                      style={{ backgroundColor: `color-mix(in oklch, ${rec.color} 12%, transparent)` }}
+                      title={`${field.label || fieldTypeLabel(field.type)} · ${rec.name}`}
+                    >
+                      <FieldIcon className="size-[1.1em] shrink-0" style={{ color: rec.color }} />
+                      {field.type !== "checkbox" ? (
+                        <span className="min-w-0 flex-1 truncate font-semibold leading-none text-foreground">
+                          {field.label || fieldTypeLabel(field.type)}
+                          {!field.required ? <span className="font-normal text-muted-foreground"> (optional)</span> : null}
                         </span>
-                        <div className="min-w-0 flex-1 truncate">
-                          <p className="truncate text-[11px] font-semibold leading-tight text-foreground">
-                            {field.label ?? field.type}
-                          </p>
-                          <p
-                            className="truncate text-[9px] font-medium leading-none mt-0.5"
-                            style={{ color: rec.color }}
-                          >
-                            {rec.name}
-                          </p>
-                        </div>
-                      </div>
-                      <span
-                        className="size-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: rec.color }}
-                        title={`Assigned to ${rec.name}`}
-                      />
+                      ) : null}
                     </div>
 
                     {isSelected && isDraft && !isMultiSelected ? (
@@ -1550,22 +1754,6 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                           </button>
                         </div>
 
-                        {/* Top-Right Quick Delete 'X' Badge */}
-                        <button
-                          type="button"
-                          aria-label="Delete field"
-                          title="Delete field"
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(event) => {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            void handleDeleteSelectedField(field.id);
-                          }}
-                          className="absolute -top-2 -right-2 z-40 flex size-4 items-center justify-center rounded-full bg-destructive text-destructive-foreground shadow-sm transition hover:scale-110 active:scale-95 border border-background cursor-pointer"
-                        >
-                          <X className="size-2.5 stroke-[3]" />
-                        </button>
-
                         {/* Square Corner Resize Handle (Documenso Style) */}
                         <button
                           type="button"
@@ -1590,12 +1778,21 @@ export default function FieldEditorPage({ params }: { params: Promise<{ id: stri
                                 startWidth + ((pointer.clientX - startX) / rect.width) * 100,
                                 startHeight + ((pointer.clientY - startY) / rect.height) * 100,
                               );
+                              lastSize = { width: next.width, height: next.height };
                               setFields((current) => current.map((item) => (item.id === field.id ? { ...item, ...next } : item)));
-                              schedulePatch(field.id, next);
                             };
+                            let lastSize: { width: number; height: number } | null = null;
                             const up = () => {
                               window.removeEventListener("pointermove", move);
                               window.removeEventListener("pointerup", up);
+                              if (lastSize) {
+                                schedulePatch(field.id, lastSize);
+                                recordPatches(
+                                  "Resize field",
+                                  new Map([[field.id, { width: startWidth, height: startHeight }]]),
+                                  new Map([[field.id, lastSize]]),
+                                );
+                              }
                             };
                             window.addEventListener("pointermove", move);
                             window.addEventListener("pointerup", up, { once: true });

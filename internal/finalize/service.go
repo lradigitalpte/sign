@@ -74,7 +74,8 @@ func (s *Service) Finalize(ctx context.Context, envelopeID string) error {
 			Text:   appearanceText(field.Type, field.Value, field.SignerName),
 			Image:  appearanceImage(field.Value),
 		}
-		if stamp.Text == "" && len(stamp.Image) == 0 {
+		stamp.Checked = field.Type == "checkbox" && appearanceChecked(field.Value)
+		if stamp.Text == "" && len(stamp.Image) == 0 && !stamp.Checked {
 			continue
 		}
 		byDocument[field.DocumentID] = append(byDocument[field.DocumentID], stamp)
@@ -130,7 +131,8 @@ func (s *Service) EnsureDocument(ctx context.Context, envelopeID, documentID str
 			Text:   appearanceText(field.Type, field.Value, field.SignerName),
 			Image:  appearanceImage(field.Value),
 		}
-		if stamp.Text == "" && len(stamp.Image) == 0 {
+		stamp.Checked = field.Type == "checkbox" && appearanceChecked(field.Value)
+		if stamp.Text == "" && len(stamp.Image) == 0 && !stamp.Checked {
 			continue
 		}
 		stamps = append(stamps, stamp)
@@ -196,9 +198,7 @@ func appearanceText(fieldType string, value json.RawMessage, signerName string) 
 	}
 	switch fieldType {
 	case "checkbox":
-		if checked, _ := payload["checked"].(bool); checked {
-			return "X"
-		}
+		// Drawn as a check mark from stamp.Checked, not as text.
 		return ""
 	case "date":
 		if iso, _ := payload["iso"].(string); strings.TrimSpace(iso) != "" {
@@ -206,13 +206,22 @@ func appearanceText(fieldType string, value json.RawMessage, signerName string) 
 		}
 	case "attachment":
 		if filename, _ := payload["filename"].(string); strings.TrimSpace(filename) != "" {
-			return "📎 " + strings.TrimSpace(filename)
+			return "Attached: " + strings.TrimSpace(filename)
 		}
 	}
 	if text, _ := payload["text"].(string); strings.TrimSpace(text) != "" {
 		return strings.TrimSpace(text)
 	}
 	return strings.TrimSpace(signerName)
+}
+
+func appearanceChecked(value json.RawMessage) bool {
+	var payload map[string]any
+	if len(value) == 0 || json.Unmarshal(value, &payload) != nil {
+		return false
+	}
+	checked, _ := payload["checked"].(bool)
+	return checked
 }
 
 func appearanceImage(value json.RawMessage) []byte {

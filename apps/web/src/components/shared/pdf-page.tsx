@@ -1,6 +1,6 @@
 "use client";
 
-import { getDocument, GlobalWorkerOptions, type PDFDocumentProxy } from "pdfjs-dist";
+import { getDocument, GlobalWorkerOptions, type PDFDocumentProxy, type RenderTask } from "pdfjs-dist";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 if (typeof window !== "undefined") {
@@ -64,6 +64,7 @@ export function PdfPage({ src, page, width = 720, className, onDocumentLoad, chi
       return;
     }
     let cancelled = false;
+    let renderTask: RenderTask | null = null;
     const pageNumber = Math.min(Math.max(1, page), pdf.numPages);
     void pdf
       .getPage(pageNumber)
@@ -84,19 +85,23 @@ export function PdfPage({ src, page, width = 720, className, onDocumentLoad, chi
         if (!context) {
           throw new Error("Canvas is unavailable");
         }
-        await pdfPage.render({ canvasContext: context, canvas, viewport }).promise;
+        renderTask = pdfPage.render({ canvasContext: context, canvas, viewport });
+        await renderTask.promise;
         if (!cancelled) {
           setLoading(false);
         }
       })
       .catch((caught) => {
-        if (!cancelled) {
+        // A newer page/zoom cancelled this render; that is expected, not an error.
+        if (!cancelled && !(caught instanceof Error && caught.name === "RenderingCancelledException")) {
           setError(caught instanceof Error ? caught.message : "Unable to render PDF");
           setLoading(false);
         }
       });
     return () => {
       cancelled = true;
+      // Stop the in-progress render so the next one can use the canvas.
+      renderTask?.cancel();
     };
   }, [page, pdf, width]);
 

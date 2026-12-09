@@ -31,7 +31,7 @@ export default function ReviewPdfPage({ params }: { params: Promise<{ id: string
 
   if (reviewQuery.isLoading || envelopeQuery.isLoading || fieldsQuery.isLoading) {
     return (
-      <div className="grid h-[calc(100dvh-4.5rem)] place-items-center bg-surface-subtle">
+      <div className="grid h-full min-h-0 place-items-center bg-surface-subtle">
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Loader2 className="size-4 animate-spin" />
           {t("loading")}
@@ -43,7 +43,7 @@ export default function ReviewPdfPage({ params }: { params: Promise<{ id: string
   if (reviewQuery.error || envelopeQuery.error || fieldsQuery.error || !review || !envelope) {
     const notFound = reviewQuery.error instanceof ApiError && reviewQuery.error.status === 404;
     return (
-      <div className="grid h-[calc(100dvh-4.5rem)] place-items-center bg-surface-subtle px-6">
+      <div className="grid h-full min-h-0 place-items-center bg-surface-subtle px-6">
         <div className="max-w-md rounded-3xl border bg-background p-6 text-center shadow-sm">
           <p className="font-semibold">{notFound ? t("notFound") : t("loadError")}</p>
           <Button asChild className="mt-4">
@@ -59,7 +59,7 @@ export default function ReviewPdfPage({ params }: { params: Promise<{ id: string
   const continueLabel = alreadySent ? t("viewEnvelope") : t("continueToSend");
 
   return (
-    <div className="flex h-[calc(100dvh-4.5rem)] min-h-0 flex-col overflow-hidden bg-surface-subtle">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface-subtle">
       <header className="flex h-16 shrink-0 items-center justify-between border-b bg-background px-4 shadow-xs sm:px-6">
         <div className="flex min-w-0 items-center gap-4">
           <Link href={`/envelopes/${id}/editor`} className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground transition hover:text-foreground">

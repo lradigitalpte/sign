@@ -41,6 +41,7 @@ import { Label } from "@/components/ui/label";
 import {
   useEnvelope,
   useEnvelopeDocuments,
+  useEnvelopeFields,
   useEnvelopeRecipients,
   useMe,
   usePlatformToken,
@@ -132,6 +133,7 @@ export default function RecipientsSetupPage({ params }: { params: Promise<{ id: 
   const me = meQuery.data?.user;
   const envelopeQuery = useEnvelope(id);
   const recipientsQuery = useEnvelopeRecipients(id);
+  const fieldsQuery = useEnvelopeFields(id);
   const documentsQuery = useEnvelopeDocuments(id);
 
   const [signingOrder, setSigningOrder] = useState(true);
@@ -227,6 +229,16 @@ export default function RecipientsSetupPage({ params }: { params: Promise<{ id: 
       return;
     }
     if (row.serverId) {
+      // Deleting a recipient also deletes every field placed for them.
+      const placed = (fieldsQuery.data ?? []).filter((field) => field.recipientId === row.serverId).length;
+      const who = row.name.trim() || row.email.trim() || "this recipient";
+      const message =
+        placed > 0
+          ? `Remove ${who}? ${placed} placed field${placed === 1 ? "" : "s"} for them will also be removed.`
+          : `Remove ${who}?`;
+      if (!window.confirm(message)) {
+        return;
+      }
       try {
         const token = await getAccessToken();
         if (!token) {
@@ -234,6 +246,7 @@ export default function RecipientsSetupPage({ params }: { params: Promise<{ id: 
         }
         await deleteEnvelopeRecipient(token, id, row.serverId);
         await queryClient.invalidateQueries({ queryKey: ["envelope-recipients", id] });
+        await queryClient.invalidateQueries({ queryKey: ["envelope-fields", id] });
       } catch (caught) {
         setError(caught instanceof ApiError ? caught.message : t("error"));
         return;
@@ -380,12 +393,11 @@ export default function RecipientsSetupPage({ params }: { params: Promise<{ id: 
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                <Link href={`/envelopes/${id}/editor`}>
-                  <Button type="button" variant="outline" size="sm" className="h-8 gap-1.5 text-xs rounded-xl">
-                    <Eye className="size-3.5" />
-                    Preview in Editor
-                  </Button>
-                </Link>
+                {/* Submitting saves the recipients first, then opens the editor. */}
+                <Button type="submit" variant="outline" size="sm" disabled={isSaving} className="h-8 gap-1.5 text-xs rounded-xl">
+                  <Eye className="size-3.5" />
+                  Preview in Editor
+                </Button>
               </div>
             </div>
           )}

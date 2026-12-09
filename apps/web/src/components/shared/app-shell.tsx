@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, CircleHelp, Eye, FileKey2, FilePenLine, FileSignature, FileText, Inbox, LayoutDashboard, Library, Menu, PenTool, Search, Settings, Users } from "lucide-react";
+import { ArrowLeft, ChevronDown, CircleHelp, Eye, FileKey2, FilePenLine, FileSignature, FileText, Inbox, LayoutDashboard, Library, Menu, PenTool, Search, Settings, Users, Wrench } from "lucide-react";
 import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -20,20 +20,38 @@ const navigation = [
   { key: "inbox", href: "/inbox", icon: Inbox },
   { key: "envelopes", href: "/envelopes", icon: FileText },
   { key: "templates", href: "/templates", icon: Library },
-  { key: "selfSign", href: "/self-sign", icon: FilePenLine },
-  { key: "signature", href: "/signature", icon: PenTool },
-  { key: "encrypt", href: "/encrypt", icon: FileKey2 },
   { key: "members", href: "/members", icon: Users },
 ] as const;
 
+// Side tools that are not part of the send -> sign -> track loop live in a collapsed group.
+const toolsNavigation = [
+  { key: "selfSign", href: "/self-sign", icon: FilePenLine },
+  { key: "signature", href: "/signature", icon: PenTool },
+  { key: "encrypt", href: "/encrypt", icon: FileKey2 },
+] as const;
+
+const allNavigation = [...navigation, ...toolsNavigation];
+
+// Full-height screens manage their own scrolling; the shell must not scroll them.
+const fullHeightRoutes = [/^\/inbox\/sign(\/|$)/, /^\/encrypt(\/|$)/, /^\/envelopes\/[^/]+\/(editor|review)(\/|$)/];
+
 type WorkspaceLayoutProps = { children: ReactNode; activeItem?: string; companyName?: string };
+
+function RailLink({ active, href, icon: Icon, label, mobile }: { active: boolean; href: string; icon: typeof Inbox; label: string; mobile: boolean }) {
+  return <Link aria-current={active ? "page" : undefined} className={cn("group flex min-h-14 w-full flex-col items-center justify-center gap-1 rounded-xl px-1.5 py-2 text-[10px] font-semibold text-white/65 transition hover:bg-white/10 hover:text-white", active && "bg-blue-400/20 text-white ring-1 ring-inset ring-blue-300/35", mobile && "min-h-12 flex-row justify-start gap-3 px-3 text-sm")} href={href}><Icon className={cn("size-5", active && "text-blue-200 drop-shadow-[0_0_7px_rgba(147,197,253,.5)]")} strokeWidth={1.8} /><span>{label}</span></Link>;
+}
 
 function WorkspaceRail({ activeItem, mobile = false }: { activeItem: string; mobile?: boolean }) {
   const t = useTranslations("AppShell");
+  const toolActive = toolsNavigation.some(({ key }) => key === activeItem);
+  const [toolsOpen, setToolsOpen] = useState(toolActive);
+  const showTools = toolsOpen || toolActive;
   return <div className="flex h-full flex-col items-center">
     <Link aria-label={t("productName")} className="mb-5 grid size-10 shrink-0 place-items-center rounded-xl bg-primary text-primary-foreground shadow-[0_0_0_3px_color-mix(in_oklch,var(--primary)_20%,transparent),0_8px_20px_-8px_color-mix(in_oklch,var(--primary)_65%,transparent)]" href="/dashboard"><FileSignature className="size-5" /></Link>
     <nav aria-label={t("primaryNavigation")} className={cn("flex w-full flex-1 flex-col gap-1 overflow-y-auto", mobile && "items-stretch")}>
-      {navigation.map(({ href, icon: Icon, key }) => { const active = activeItem === key; return <Link aria-current={active ? "page" : undefined} className={cn("group flex min-h-14 w-full flex-col items-center justify-center gap-1 rounded-xl px-1.5 py-2 text-[10px] font-semibold text-white/65 transition hover:bg-white/10 hover:text-white", active && "bg-blue-400/20 text-white ring-1 ring-inset ring-blue-300/35", mobile && "min-h-12 flex-row justify-start gap-3 px-3 text-sm")} href={href} key={key}><Icon className={cn("size-5", active && "text-blue-200 drop-shadow-[0_0_7px_rgba(147,197,253,.5)]")} strokeWidth={1.8} /><span>{t(`navigation.${key}`)}</span></Link>; })}
+      {navigation.map(({ href, icon, key }) => <RailLink active={activeItem === key} href={href} icon={icon} key={key} label={t(`navigation.${key}`)} mobile={mobile} />)}
+      <button aria-expanded={showTools} className={cn("mt-2 flex min-h-11 w-full flex-col items-center justify-center gap-0.5 rounded-xl border-t border-white/10 px-1.5 pt-2 text-[10px] font-semibold text-white/55 transition hover:text-white", mobile && "flex-row justify-start gap-3 px-3 text-sm")} onClick={() => setToolsOpen((open) => !open)} type="button"><Wrench className="size-4" strokeWidth={1.8} /><span className="inline-flex items-center gap-0.5">{t("tools")}<ChevronDown className={cn("size-3 transition", showTools && "rotate-180")} /></span></button>
+      {showTools ? toolsNavigation.map(({ href, icon, key }) => <RailLink active={activeItem === key} href={href} icon={icon} key={key} label={t(`navigation.${key}`)} mobile={mobile} />) : null}
     </nav>
     <Link className={cn("mt-3 flex min-h-14 w-full flex-col items-center justify-center gap-1 border-t border-white/10 pt-3 text-[10px] font-semibold text-white/65 transition hover:text-white", activeItem === "settings" && "text-white", mobile && "min-h-12 flex-row justify-start gap-3 px-3 text-sm")} href="/settings/profile"><Settings className="size-5" strokeWidth={1.8} /><span>{t("settings")}</span></Link>
   </div>;
@@ -43,8 +61,10 @@ function HeaderActions({ companyName, userName, userEmail }: { companyName: stri
   const t = useTranslations("AppShell");
   return (
     <div className="ms-auto flex items-center gap-1 sm:gap-2">
-      <Button aria-label={t("help")} className="hidden sm:inline-flex" size="icon" variant="ghost">
-        <CircleHelp />
+      <Button aria-label={t("help")} asChild className="hidden sm:inline-flex" size="icon" variant="ghost">
+        <Link href="/contact" title={t("help")}>
+          <CircleHelp />
+        </Link>
       </Button>
       <ThemeSwitcher />
       <LocaleSwitcher />
@@ -130,7 +150,7 @@ function WorkspaceLayout({ children, activeItem = "overview" }: WorkspaceLayoutP
     );
   }
 
-  const routeActiveItem = navigation.find(({ href }) => pathname === href || pathname.startsWith(`${href}/`))?.key ?? activeItem;
+  const routeActiveItem = allNavigation.find(({ href }) => pathname === href || pathname.startsWith(`${href}/`))?.key ?? activeItem;
   const currentTitle = t(`navigation.${routeActiveItem}`);
   return <div className="workspace-canvas h-dvh overflow-hidden p-2 text-foreground sm:p-3">
     <div className="flex h-full min-h-0 gap-2">
@@ -144,7 +164,7 @@ function WorkspaceLayout({ children, activeItem = "overview" }: WorkspaceLayoutP
         </header>
         {meQuery.data?.workspace.role === "viewer" ? <div className="flex shrink-0 items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200 sm:px-5"><Eye className="size-3.5 shrink-0" /><span>You have <strong>view-only</strong> access to {companyName}. You can review documents and audit trails, but not create, send, or change anything.</span></div> : null}
         <WorkspaceBanners />
-        <div className={cn("min-h-0 flex-1 bg-surface-subtle", pathname.startsWith("/inbox/sign") || pathname.startsWith("/encrypt") ? "overflow-hidden" : "overflow-y-auto")}>{children}</div>
+        <div className={cn("min-h-0 flex-1 bg-surface-subtle", fullHeightRoutes.some((route) => route.test(pathname)) ? "overflow-hidden" : "overflow-y-auto")}>{children}</div>
       </section>
     </div>
   </div>;

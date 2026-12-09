@@ -9,7 +9,10 @@ import (
 )
 
 func TestAppearanceText(t *testing.T) {
-	if got := appearanceText("checkbox", json.RawMessage(`{"checked":true}`), "Ada"); got != "X" {
+	if !appearanceChecked(json.RawMessage(`{"checked":true}`)) || appearanceChecked(json.RawMessage(`{"checked":false}`)) {
+		t.Fatalf("checkbox checked state not read correctly")
+	}
+	if got := appearanceText("checkbox", json.RawMessage(`{"checked":true}`), "Ada"); got != "" {
 		t.Fatalf("checkbox=%q", got)
 	}
 	if got := appearanceText("date", json.RawMessage(`{"iso":"2026-08-30"}`), "Ada"); got != "2026-08-30" {
