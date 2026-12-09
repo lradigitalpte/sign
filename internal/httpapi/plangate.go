@@ -46,7 +46,13 @@ func takesSeat(role string) bool {
 
 var planRules = []planRule{
 	// Sending: Free has a monthly allowance.
-	{http.MethodPost, regexp.MustCompile(`^/v1/envelopes/[^/]+/send/?$`), func(e billing.Entitlements, _ map[string]any) error { return e.CheckSend() }},
+	// A self-sign (the sender is the only signer) never counts: planGate checks that on errSelfSignCheck.
+	{http.MethodPost, envelopeSendPath, func(e billing.Entitlements, _ map[string]any) error {
+		if err := e.CheckSend(); err != nil {
+			return errSelfSignCheck{err}
+		}
+		return nil
+	}},
 
 	// Seats: inviting or promoting someone who can send.
 	{http.MethodPost, regexp.MustCompile(`^/v1/members/invite/?$`), func(e billing.Entitlements, body map[string]any) error {
@@ -129,6 +135,13 @@ var errPromotion = errors.New("check promotion")
 
 var memberRolePath = regexp.MustCompile(`^/v1/members/([^/]+)/role/?$`)
 
+var envelopeSendPath = regexp.MustCompile(`^/v1/envelopes/([^/]+)/send/?$`)
+
+// errSelfSignCheck carries a send-limit error that planGate drops when the envelope is a self-sign.
+type errSelfSignCheck struct{ planErr error }
+
+func (e errSelfSignCheck) Error() string { return e.planErr.Error() }
+
 // maxGatedBody is how much of a JSON body planGate reads. Larger bodies (file uploads) aren't JSON rules.
 const maxGatedBody = 64 << 10
 
@@ -182,6 +195,18 @@ func planGate(db *pgxpool.Pool) func(http.Handler) http.Handler {
 					var current string
 					if qerr := db.QueryRow(r.Context(), `SELECT role::text FROM organization_memberships WHERE organization_id = $1::uuid AND user_id::text = $2`, session.Workspace.ID, match[1]).Scan(&current); qerr == nil && !takesSeat(current) {
 						err = entitlements.CheckSeat()
+					}
+				}
+			}
+			var selfSignCheck errSelfSignCheck
+			if errors.As(err, &selfSignCheck) {
+				err = selfSignCheck.planErr
+				if match := envelopeSendPath.FindStringSubmatch(r.URL.Path); match != nil {
+					selfSign, qerr := billing.IsSelfSignEnvelope(r.Context(), db, session.Workspace.ID, match[1])
+					if qerr != nil {
+						slog.ErrorContext(r.Context(), "check self-sign envelope", "error", qerr)
+					} else if selfSign {
+						err = nil
 					}
 				}
 			}

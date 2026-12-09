@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,6 +129,30 @@ func TestIntegrationPlanGate(t *testing.T) {
 		}
 	}
 
+	// Self-signs (the sender is the only signer) don't use the allowance.
+	ownerEmail := "gate-owner-" + suffix + "@example.com"
+	insertSelfSign := func(sent bool) string {
+		t.Helper()
+		var envelopeID string
+		status, sentAt := "draft", "NULL"
+		if sent {
+			status, sentAt = "in_progress", "now()"
+		}
+		if err := pool.QueryRow(ctx, `INSERT INTO envelopes (organization_id, created_by, title, status, sent_at) VALUES ($1::uuid, $2::uuid, 'Self-sign', '`+status+`', `+sentAt+`) RETURNING id::text`, orgID, ownerID).Scan(&envelopeID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO recipients (envelope_id, name, email, role) VALUES ($1::uuid, 'Gate owner', $2, 'signer')`, envelopeID, strings.ToUpper(ownerEmail)); err != nil {
+			t.Fatal(err)
+		}
+		return envelopeID
+	}
+	for i := 0; i < 3; i++ {
+		insertSelfSign(true)
+	}
+	if code, payload := call(http.MethodPost, "/v1/envelopes/abc/send", nil); code != http.StatusOK {
+		t.Fatalf("send after three self-signs = %d %v, want 200", code, payload)
+	}
+
 	// Free's monthly sends: three this month, so the fourth is blocked.
 	for i := 0; i < 3; i++ {
 		if _, err := pool.Exec(ctx, `INSERT INTO envelopes (organization_id, created_by, title, status, sent_at) VALUES ($1::uuid, $2::uuid, 'Sent', 'in_progress', now())`, orgID, ownerID); err != nil {
@@ -136,6 +161,10 @@ func TestIntegrationPlanGate(t *testing.T) {
 	}
 	if code, payload := call(http.MethodPost, "/v1/envelopes/abc/send", nil); code != http.StatusPaymentRequired || payload["code"] != "send_limit" {
 		t.Fatalf("fourth send = %d %v", code, payload)
+	}
+	selfSignDraft := insertSelfSign(false)
+	if code, payload := call(http.MethodPost, "/v1/envelopes/"+selfSignDraft+"/send", nil); code != http.StatusOK {
+		t.Fatalf("self-sign at the limit = %d %v, want 200", code, payload)
 	}
 
 	// A paid plan lifts the limits it includes.

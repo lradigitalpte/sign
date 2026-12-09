@@ -2,8 +2,11 @@ package billing
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"signing-platform/internal/features"
 )
@@ -111,7 +114,7 @@ func LoadEntitlements(ctx context.Context, db entitlementQuerier, organizationID
 	}
 	if err := db.QueryRow(ctx, `
 SELECT
-  (SELECT count(*) FROM envelopes WHERE organization_id = $1::uuid AND sent_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'),
+  (SELECT count(*) FROM envelopes e WHERE e.organization_id = $1::uuid AND e.sent_at >= date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND NOT `+SelfSignCondition("e")+`),
   (SELECT count(*) FROM organization_invitations WHERE organization_id = $1::uuid AND status = 'pending' AND expires_at > now() AND role <> 'viewer')`, organizationID).
 		Scan(&e.SentThisMonth, &e.PendingSeats); err != nil {
 		return Entitlements{}, err
@@ -155,6 +158,25 @@ func (e Entitlements) CheckSeat() error {
 	}
 	return &PlanError{Code: "seat_limit",
 		Message: fmt.Sprintf("All %d seats are in use (pending invitations count too). Add seats to your plan, or invite them as a viewer.", e.Seats)}
+}
+
+// SelfSignCondition is a SQL condition, true when the envelope aliased as alias is a self-sign:
+// its only recipient is a signer whose email is the creator's. Self-signs don't go to anyone else,
+// so they don't count against the monthly sending allowance. It mirrors isSoloSelfSign in the web app.
+func SelfSignCondition(alias string) string {
+	return fmt.Sprintf(`((SELECT count(*) FROM recipients sr WHERE sr.envelope_id = %[1]s.id) = 1
+  AND EXISTS (SELECT 1 FROM recipients sr JOIN users su ON su.id = %[1]s.created_by
+    WHERE sr.envelope_id = %[1]s.id AND sr.role = 'signer' AND lower(trim(sr.email)) = lower(trim(su.email))))`, alias)
+}
+
+// IsSelfSignEnvelope reports whether the workspace's envelope is a self-sign (see SelfSignCondition).
+func IsSelfSignEnvelope(ctx context.Context, db querier, organizationID, envelopeID string) (bool, error) {
+	var selfSign bool
+	err := db.QueryRow(ctx, `SELECT `+SelfSignCondition("e")+` FROM envelopes e WHERE e.id::text = $1 AND e.organization_id = $2::uuid`, envelopeID, organizationID).Scan(&selfSign)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return selfSign, err
 }
 
 // CheckSend returns a PlanError when the monthly sending allowance is used up.

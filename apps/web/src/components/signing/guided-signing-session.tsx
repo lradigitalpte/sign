@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, CalendarDays, Check, ImageUp, Loader2, PenLine, Redo2, Trash2, Undo2 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import Link from "next/link";
@@ -16,12 +17,12 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { useSignaturePreferences } from "@/hooks/use-envelope-api";
+import { usePlatformToken, useSignaturePreferences } from "@/hooks/use-envelope-api";
 import { handleUndoShortcut, isTypingTarget, useUndoHistory } from "@/hooks/use-undo-history";
 import { signatureFontById } from "@/lib/signature-fonts";
 import { CHECKERBOARD_CLASS, renderTypedSignaturePng, SIGNATURE_INK_COLORS, signatureInkById, trimTransparentCanvas } from "@/lib/signature-maker";
 import { clampPlacement, signingLinkErrorMessage, SIGNING_FIELD_LABELS, SIGNING_FIELD_SIZES, type FieldPlacement } from "@/lib/field-placement";
-import { ApiError, completeSigning, createSigningField, deleteSigningField, getSigningSession, saveSigningField, signingDocumentPath, updateSigningFieldPlacement, uploadSigningFieldFile, viewSigningSession, type SigningField, type SigningSession } from "@/lib/platform-api";
+import { ApiError, completeSigning, updateSignaturePreferences, createSigningField, deleteSigningField, getSigningSession, saveSigningField, signingDocumentPath, updateSigningFieldPlacement, uploadSigningFieldFile, viewSigningSession, type SignatureAppearance, type SigningField, type SigningSession } from "@/lib/platform-api";
 import { cn } from "@/lib/utils";
 
 type Appearance = { id?: string; name?: string; text: string; image?: string; source?: string; font?: string; color?: string; items?: Appearance[] };
@@ -30,9 +31,36 @@ function mergeField(field: SigningField, override?: Partial<SigningField>) {
   return override ? { ...field, ...override } : field;
 }
 
+/** One date format everywhere (screen and PDF): "Jan 15, 2026", built from the calendar date. */
+export function formatSigningDate(iso: string) {
+  const date = new Date(`${iso}T00:00:00`);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+}
+
+function todayIso() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+function dateValue(iso: string) {
+  return { iso, text: formatSigningDate(iso) };
+}
+
+/** An unchecked checkbox is stored as {checked:false} but counts as empty. */
+function isFilled(field: SigningField) {
+  if (!field.completed) return false;
+  if (field.type === "checkbox") return (field.value as { checked?: boolean } | null | undefined)?.checked === true;
+  return true;
+}
+
+function normalizeField(field: SigningField): SigningField {
+  const filled = isFilled(field);
+  return filled === field.completed ? field : { ...field, completed: filled };
+}
+
 function fieldValue(field: SigningField, name: string): unknown {
   if (field.type === "date") {
-    return { iso: new Date().toISOString().slice(0, 10), text: new Date().toLocaleDateString() };
+    return dateValue(todayIso());
   }
   if (field.type === "checkbox") {
     return { checked: true };
@@ -125,6 +153,38 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   const t = useTranslations("RecipientSigning");
   const router = useRouter();
   const preferences = useSignaturePreferences();
+  const queryClient = useQueryClient();
+  const { getAccessToken } = usePlatformToken();
+  const uploadedLocalRef = useRef(false);
+
+  // Signatures adopted while signing used to live only in this browser, so the Signature page
+  // (which lists the account's library) never showed them. In the workspace, keep the account
+  // library in step: add the adopted appearance if it's new and make it the default.
+  const rememberInAccount = async (kind: "signature" | "initials", value: Appearance) => {
+    if (variant !== "workspace") return;
+    try {
+      const accessToken = await getAccessToken();
+      if (!accessToken) return;
+      const current = queryClient.getQueryData<{ signature?: SignatureAppearance; initials?: SignatureAppearance }>(["signature-preferences"]) ?? preferences.data ?? {};
+      const existing = current[kind];
+      const library: SignatureAppearance[] = existing?.items?.length ? existing.items : existing ? [existing] : [];
+      const { items: _ignored, ...plain } = value;
+      void _ignored;
+      const match = library.find((item) => (plain.image ? item.image === plain.image : !item.image && item.text === plain.text && item.font === plain.font));
+      const chosen: SignatureAppearance = match ?? {
+        ...plain,
+        id: plain.id ?? crypto.randomUUID(),
+        name: plain.name ?? (kind === "initials" ? "Initials" : "My signature"),
+        source: plain.source === "draw" || plain.source === "upload" || plain.source === "type" ? plain.source : plain.image ? "draw" : "type",
+      };
+      const items = match ? library : [...library, chosen];
+      const next = { ...current, [kind]: { ...chosen, items } };
+      await updateSignaturePreferences(accessToken, next);
+      queryClient.setQueryData(["signature-preferences"], next);
+    } catch {
+      // Signing must not fail because the library couldn't be updated.
+    }
+  };
   const [session, setSession] = useState<SigningSession | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [fullName, setFullName] = useState("");
@@ -207,6 +267,12 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   useEffect(() => {
     const signature = preferences.data?.signature;
     if (!signature) {
+      // One-time catch-up: a signature saved only in this browser goes into the account library.
+      const local = preferences.isSuccess ? readSaved("signature") : null;
+      if (local && !uploadedLocalRef.current) {
+        uploadedLocalRef.current = true;
+        void rememberInAccount("signature", local);
+      }
       return;
     }
     const items = signature.items?.length ? signature.items : [signature];
@@ -220,7 +286,9 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     if (preferences.data?.initials) {
       writeSaved("initials", preferences.data.initials);
     }
-  }, [preferences.data]);
+    // rememberInAccount is guarded by uploadedLocalRef, so re-running it with a stale closure is harmless.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preferences.data, preferences.isSuccess]);
 
   // Latest session for history callbacks, which outlive the render that recorded them.
   const sessionRef = useRef<SigningSession | null>(null);
@@ -229,10 +297,12 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   }, [session]);
 
   const document = session?.documents[0];
-  const remaining = session?.remainingRequired ?? 0;
-  const ownFields = useMemo(() => session?.fields.filter((field) => field.recipientId === session.recipient.id) ?? [], [session]);
+  // Fields as the UI should treat them: an unchecked checkbox is not filled.
+  const fields = useMemo(() => (session?.fields ?? []).map(normalizeField), [session]);
+  const ownFields = useMemo(() => fields.filter((field) => field.recipientId === session?.recipient.id), [fields, session]);
+  const remaining = ownFields.filter((field) => field.required && !field.completed).length;
 
-  const selectedField = session?.fields.find((field) => field.id === selectedFieldId) ?? null;
+  const selectedField = fields.find((field) => field.id === selectedFieldId) ?? null;
 
   const clearPlacementTimer = (fieldId: string) => {
     const timer = placementTimers.current.get(fieldId);
@@ -414,6 +484,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
       setAdopted(next);
     }
     writeSaved(kind, next);
+    void rememberInAccount(kind, next);
     setPickerOpen(false);
     setPickerTarget(null);
     setPage(field.page);
@@ -610,7 +681,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
         }
         return;
       }
-      const field = session.fields.find((item) => item.id === selectedFieldId);
+      const field = fields.find((item) => item.id === selectedFieldId);
       if (!field || field.recipientId !== session.recipient.id || busy) {
         return;
       }
@@ -697,13 +768,16 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   const byPosition = (a: SigningField, b: SigningField) => a.page - b.page || a.y - b.y || a.x - b.x;
   const guideField = ownFields.filter((field) => field.required && !field.completed).sort(byPosition)[0] ?? null;
   const anyFilled = ownFields.some((field) => field.completed);
+  // Fresh self-sign layout: nothing to sign yet, so prompt for a signature field.
+  const needsFields = layoutMode && session.recipient.role === "signer" && ownFields.length === 0;
   const guideLabel = guideField ? (anyFilled ? "Next" : "Start") : null;
   const requiredTotal = ownFields.filter((field) => field.required).length;
   const requiredDone = requiredTotal - remaining;
   const isApprover = session.recipient.role === "approver";
   const finishLabel = isApprover ? t("finishApprove") : t("finishSubmit");
   const canFinish =
-    (session.recipient.role !== "signer" || remaining === 0) &&
+    // Approvers too: any required field assigned to this recipient must be filled before finishing.
+    remaining === 0 &&
     (!layoutMode || session.recipient.role !== "signer" || ownFields.some((field) => field.type === "signature" && field.completed));
 
   return (
@@ -724,7 +798,9 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
         <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-semibold">{session.envelope.title}</p>
           <p className="truncate text-[11px] text-muted-foreground">
-            {isApprover
+            {needsFields
+              ? "Add a signature field to start"
+              : isApprover
               ? t("approvalProgress")
               : t("fieldProgress", { current: Math.min(requiredDone + (remaining > 0 ? 1 : 0), Math.max(requiredTotal, 1)), total: Math.max(requiredTotal, 1) })}
           </p>
@@ -758,13 +834,19 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
         <Button
           size="sm"
           className="shrink-0 rounded-full bg-amber-400 px-4 font-semibold text-black shadow-sm hover:bg-amber-300"
-          onClick={() => (guideField ? goToField(guideField) : void finish())}
+          onClick={() => (needsFields ? setArmedType("signature") : guideField ? goToField(guideField) : void finish())}
           disabled={busy}
-          title={guideField ? `Go to ${guideField.label ?? SIGNING_FIELD_LABELS[guideField.type]}` : undefined}
+          title={
+            needsFields
+              ? "Pick where your signature goes"
+              : guideField
+                ? `Go to ${guideField.label ?? SIGNING_FIELD_LABELS[guideField.type]}`
+                : undefined
+          }
         >
           {busy ? <Loader2 className="size-4 animate-spin" /> : null}
-          {guideLabel ?? finishLabel}
-          {guideField ? <ArrowRight className="size-4 rtl:rotate-180" /> : null}
+          {needsFields ? "Add signature" : (guideLabel ?? finishLabel)}
+          {guideField || needsFields ? <ArrowRight className="size-4 rtl:rotate-180" /> : null}
         </Button>
       </header>
       {error ? <p className="shrink-0 bg-destructive/5 px-4 py-2 text-xs text-destructive">{error}</p> : null}
@@ -807,7 +889,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
               onDocumentLoad={({ pageCount: count }) => setRenderedPages(count)}
             >
               <SigningOverlaySurface onBackgroundClick={() => setSelectedFieldId(null)}>
-                {session.fields
+                {fields
                   .filter((field) => {
                     const shown = displayField(field, fieldOverrides[field.id]);
                     return shown.page === page;
@@ -821,7 +903,8 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
                         key={field.id}
                         fieldId={field.id}
                         busy={busy}
-                        movable={isSelected && isOwn}
+                        // Only a self-signer laying out their own document may move fields; others fill them where the sender put them.
+                        movable={layoutMode && isSelected && isOwn}
                         readOnly={!isOwn}
                         field={shown}
                         selected={isSelected}
@@ -841,15 +924,20 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
                       goToField(guideField);
                       activate(guideField);
                     }}
-                    className="absolute z-40 flex -translate-y-1/2 items-center gap-1 rounded-md bg-amber-400 px-2 py-1 text-[11px] font-bold text-black shadow-md transition hover:bg-amber-300"
+                    className={cn(
+                      "absolute z-40 flex items-center gap-1 rounded-md bg-amber-400 px-2 py-1 text-[11px] font-bold text-black shadow-md transition hover:bg-amber-300",
+                      guideField.x + guideField.width < 80 ? "-translate-y-1/2" : "-translate-y-full",
+                    )}
+                    // Sit to the right of the field (pointing back at it) so the document's own label
+                    // on the left stays readable; near the right edge, sit just above the field instead.
                     style={
-                      guideField.x > 12
-                        ? { top: `${guideField.y + guideField.height / 2}%`, right: `${100 - guideField.x + 0.6}%` }
-                        : { top: `${guideField.y + guideField.height / 2}%`, left: `${guideField.x + guideField.width + 0.6}%` }
+                      guideField.x + guideField.width < 80
+                        ? { top: `${guideField.y + guideField.height / 2}%`, left: `${guideField.x + guideField.width + 0.8}%` }
+                        : { top: `${Math.max(0, guideField.y - 0.4)}%`, left: `${guideField.x}%` }
                     }
                   >
+                    <ArrowRight className="size-3 rotate-180 rtl:rotate-0" />
                     {guideField.type === "signature" || guideField.type === "initials" ? "Sign" : "Fill"}
-                    <ArrowRight className={cn("size-3", guideField.x <= 12 && "rotate-180")} />
                   </button>
                 ) : null}
               </SigningOverlaySurface>
@@ -1008,6 +1096,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
           const next = { ...value, items: readSaved("signature")?.items };
           setAdopted(next);
           writeSaved("signature", next);
+          void rememberInAccount("signature", next);
           setPickerOpen(false);
         }}
       />
@@ -1046,7 +1135,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
                 setTextTarget(null);
                 if (field.type === "date") {
                   const iso = draft.trim();
-                  void fill(field, { iso, text: new Date(`${iso}T00:00:00`).toLocaleDateString() });
+                  void fill(field, dateValue(iso));
                   return;
                 }
                 void fill(field, { text: draft.trim() });

@@ -86,7 +86,7 @@ ORDER BY d.position, f.page, f.created_at`, session.Envelope.ID)
 		if err := fields.Scan(&field.ID, &field.DocumentID, &field.RecipientID, &field.Type, &field.Page, &field.X, &field.Y, &field.Width, &field.Height, &field.Label, &field.Required, &field.Options, &field.Value, &completedAt); err != nil {
 			return Session{}, err
 		}
-		field.Completed = completedAt != nil || len(field.Value) > 0
+		field.Completed = fieldCompleted(field.Type, completedAt != nil, field.Value)
 		session.Fields = append(session.Fields, field)
 	}
 	if err := fields.Err(); err != nil {
@@ -167,7 +167,8 @@ func (s *PostgresStore) SaveField(ctx context.Context, recipientID, fieldID stri
 		}
 	}
 	err := s.db.QueryRow(ctx, `
-UPDATE document_fields f SET value=$3::jsonb, completed_at=now(), updated_at=now(),
+UPDATE document_fields f SET value=$3::jsonb, updated_at=now(),
+  completed_at=CASE WHEN f.type::text = 'checkbox' AND COALESCE(($3::jsonb->>'checked')::boolean, false) = false THEN NULL ELSE now() END,
   page=COALESCE($4, f.page),
   x=COALESCE($5::numeric, f.x),
   y=COALESCE($6::numeric, f.y),
@@ -183,7 +184,7 @@ RETURNING f.id::text, f.document_id::text, f.type::text, f.page, f.x::float8, f.
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Field{}, ErrUnavailable
 	}
-	field.Completed = true
+	field.Completed = fieldCompleted(field.Type, completedAt != nil, field.Value)
 	return field, err
 }
 
@@ -205,7 +206,7 @@ RETURNING f.id::text, f.document_id::text, f.type::text, f.page, f.x::float8, f.
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Field{}, ErrUnavailable
 	}
-	field.Completed = completedAt != nil || len(field.Value) > 0
+	field.Completed = fieldCompleted(field.Type, completedAt != nil, field.Value)
 	return field, err
 }
 
@@ -230,7 +231,7 @@ RETURNING id::text, document_id::text, type::text, page, x::float8, y::float8, w
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Field{}, ErrUnavailable
 	}
-	field.Completed = completedAt != nil || len(field.Value) > 0
+	field.Completed = fieldCompleted(field.Type, completedAt != nil, field.Value)
 	return field, err
 }
 
