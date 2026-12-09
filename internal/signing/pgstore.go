@@ -295,6 +295,14 @@ WHERE id=$1::uuid AND status='in_progress'
 		if err != nil {
 			return err
 		}
+		// CC recipients have nothing to do; once everyone else has finished, their part is done
+		// too (they receive the completed copy), so they shouldn't stay "Pending" forever.
+		_, err = tx.Exec(ctx, `
+UPDATE recipients SET status='completed', completed_at=now(), updated_at=now()
+WHERE envelope_id=$1::uuid AND role='cc' AND status IN ('pending','sent','viewed')`, envelopeID)
+		if err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

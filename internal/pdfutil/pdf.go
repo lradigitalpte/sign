@@ -68,6 +68,9 @@ func Sample(pages int) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// StampFields draws filled-in field values onto the document. Text values become real PDF
+// text (sharp at any zoom, selectable and searchable); signatures, initials, check marks and
+// text the standard font can't show become small images sized to their own field.
 func StampFields(data []byte, stamps []Stamp) ([]byte, error) {
 	if len(stamps) == 0 {
 		return data, nil
@@ -76,39 +79,78 @@ func StampFields(data []byte, stamps []Stamp) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	grouped := map[int][]*model.Watermark{}
+	images := map[int][]*model.Watermark{}
+	texts := map[int][]vectorText{}
+	textStamps := map[int][]Stamp{} // kept for the image fallback below
 	for pageNumber, dim := range dims {
 		page := pageNumber + 1
-		pageStamps := []Stamp{}
 		for _, stamp := range stamps {
-			if stamp.Page == page {
-				pageStamps = append(pageStamps, stamp)
+			if stamp.Page != page {
+				continue
+			}
+			boxX, boxY, boxW, boxH := fieldRect(dim.Width, dim.Height, stamp.X, stamp.Y, stamp.Width, stamp.Height)
+			if boxW <= 0 || boxH <= 0 {
+				continue
+			}
+			if !stamp.Checked && len(stamp.Image) == 0 {
+				text := strings.TrimSpace(stamp.Text)
+				if text == "" {
+					continue
+				}
+				if coreFontEncodable(text) {
+					texts[page] = append(texts[page], layoutVectorText(text, dim.Height, boxX, boxY, boxW, boxH))
+					textStamps[page] = append(textStamps[page], stamp)
+					continue
+				}
+			}
+			watermark, err := stampWatermark(stamp, dim.Height, boxX, boxY, boxW, boxH)
+			if err != nil {
+				return nil, fmt.Errorf("stamp field on page %d: %w", page, err)
+			}
+			images[page] = append(images[page], watermark)
+		}
+	}
+
+	out := data
+	if len(texts) > 0 {
+		stamped, err := addVectorText(out, texts)
+		if err == nil {
+			out = stamped
+		} else {
+			// Some PDFs pdfcpu can stamp images onto but not rewrite as text: draw the text as images.
+			for page, items := range textStamps {
+				dim := dims[page-1]
+				for _, stamp := range items {
+					boxX, boxY, boxW, boxH := fieldRect(dim.Width, dim.Height, stamp.X, stamp.Y, stamp.Width, stamp.Height)
+					watermark, werr := stampWatermark(stamp, dim.Height, boxX, boxY, boxW, boxH)
+					if werr != nil {
+						return nil, fmt.Errorf("stamp field on page %d: %w", page, werr)
+					}
+					images[page] = append(images[page], watermark)
+				}
 			}
 		}
-		if len(pageStamps) == 0 {
-			continue
-		}
-		overlayPNG, err := renderPageOverlay(dim.Width, dim.Height, pageStamps)
-		if err != nil {
+	}
+	if len(images) > 0 {
+		var buf bytes.Buffer
+		if err := api.AddWatermarksSliceMap(bytes.NewReader(out), &buf, images, nil); err != nil {
 			return nil, err
 		}
-		// Overlay PNG uses OverlayScale pixels per PDF point; map it back to page size in points.
-		pixelWidth := float64(int(math.Round(dim.Width * OverlayScale)))
-		desc := fmt.Sprintf("pos:tl, off:0 0, rot:0, scale:%.6f abs, op:1", dim.Width/pixelWidth)
-		watermark, err := api.ImageWatermarkForReader(bytes.NewReader(overlayPNG), desc, true, false, types.POINTS)
-		if err != nil {
-			return nil, fmt.Errorf("stamp overlay page %d: %w", page, err)
-		}
-		grouped[page] = append(grouped[page], watermark)
+		out = buf.Bytes()
 	}
-	if len(grouped) == 0 {
-		return data, nil
-	}
-	var out bytes.Buffer
-	if err := api.AddWatermarksSliceMap(bytes.NewReader(data), &out, grouped, nil); err != nil {
+	return out, nil
+}
+
+// stampWatermark renders one field to a small PNG and anchors it at the field's box.
+// boxY is measured from the page top; pdfcpu offsets are from the bottom-left corner.
+func stampWatermark(stamp Stamp, pageH, boxX, boxY, boxW, boxH float64) (*model.Watermark, error) {
+	png, err := renderStampPNG(stamp, boxW, boxH)
+	if err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	pixelWidth := math.Max(1, math.Ceil(boxW*OverlayScale))
+	desc := fmt.Sprintf("pos:bl, off:%.3f %.3f, rot:0, scale:%.6f abs, op:1", boxX, pageH-(boxY+boxH), boxW/pixelWidth)
+	return api.ImageWatermarkForReader(bytes.NewReader(png), desc, true, false, types.POINTS)
 }
 
 func Evidence(title string, lines []string) ([]byte, error) {

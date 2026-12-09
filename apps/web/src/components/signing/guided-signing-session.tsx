@@ -5,13 +5,14 @@ import { ArrowLeft, ArrowRight, CalendarDays, Check, ImageUp, Loader2, PenLine, 
 import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { FieldPlacementLayer } from "@/components/signing/field-placement-layer";
 import { SignatureFontPicker } from "@/components/signing/signature-font-picker";
 import { SigningFieldPalette } from "@/components/signing/signing-field-palette";
 import { SigningFieldOverlay, SigningOverlaySurface } from "@/components/signing/signing-field-overlay";
-import { PdfPage, PdfPager } from "@/components/shared/pdf-page";
+import { PdfPages, PdfThumbnails, type PdfPagesHandle } from "@/components/shared/pdf-document";
+import { PdfPager } from "@/components/shared/pdf-page";
 import { SignaturePad, type SignaturePadHandle } from "@/components/shared/signature-pad";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -190,10 +191,49 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   const [fullName, setFullName] = useState("");
   const [adopted, setAdopted] = useState<Appearance | null>(() => readSaved("signature"));
   const [busy, setBusy] = useState(false);
-  const [page, setPage] = useState(1);
+  const [page, setPageInView] = useState(1);
   const [renderedPages, setRenderedPages] = useState(1);
   // Fit the page to the available width (phones), up to the desktop size.
-  const pageAreaRef = useRef<HTMLElement>(null);
+  const pageAreaRef = useRef<HTMLElement | null>(null);
+  // The scroll container is also passed to PdfPages, so keep it in state as well as a ref.
+  const [pageArea, setPageArea] = useState<HTMLElement | null>(null);
+  const setPageAreaRef = useCallback((element: HTMLElement | null) => {
+    pageAreaRef.current = element;
+    setPageArea(element);
+  }, []);
+  // All pages are stacked; `page` is the one most in view. pageRef mirrors it for callbacks.
+  const pagesRef = useRef<PdfPagesHandle>(null);
+  const pageRef = useRef(1);
+  const showPage = (target: number) => {
+    if (pageRef.current === target) return;
+    let tries = 0;
+    const attempt = () => {
+      if (pageAreaRef.current?.querySelector(`[data-pdf-page="${target}"]`)) {
+        pagesRef.current?.scrollToPage(target);
+      } else if (tries++ < 100) {
+        window.setTimeout(attempt, 50);
+      }
+    };
+    attempt();
+  };
+  // Brings a field into view only when it is off-screen (after undo/redo or a server update).
+  const revealField = (fieldId: string) => {
+    let tries = 0;
+    const attempt = () => {
+      const area = pageAreaRef.current;
+      const element = area?.querySelector<HTMLElement>(`[data-field-id="${fieldId}"]`);
+      if (!area || !element) {
+        if (tries++ < 40) window.setTimeout(attempt, 50);
+        return;
+      }
+      const box = element.getBoundingClientRect();
+      const view = area.getBoundingClientRect();
+      if (box.top < view.top || box.bottom > view.bottom || box.left < view.left || box.right > view.right) {
+        element.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+      }
+    };
+    window.setTimeout(attempt, 0);
+  };
   const [pageWidth, setPageWidth] = useState(820);
   useEffect(() => {
     const area = pageAreaRef.current;
@@ -219,6 +259,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   // Placement of each field when the current drag/resize gesture started, for undo.
   const gestureStart = useRef(new Map<string, FieldPlacement>());
   const [armedType, setArmedType] = useState<SigningField["type"] | null>(null);
+  const [visitedOptional, setVisitedOptional] = useState<Set<string>>(() => new Set());
   const history = useUndoHistory({
     onError: (caught) => setError(caught instanceof Error ? caught.message : "Could not undo that change."),
   });
@@ -247,7 +288,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
         setFullName((current) => current || value.recipient.name);
         const nextField = value.fields.find((field) => field.recipientId === value.recipient.id && !field.completed);
         if (nextField) {
-          setPage(nextField.page);
+          showPage(nextField.page);
         }
         if (value.recipient.status === "completed") {
           router.replace(completedPath(variant, token, value.envelope.id));
@@ -375,7 +416,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     dropOverride(liveId);
     const result = await updateSigningFieldPlacement(token, liveId, placement);
     setSession(result.session);
-    setPage(placement.page);
+    revealField(liveId);
   };
 
   const recordPlacement = (fieldId: string, before: FieldPlacement, after: FieldPlacement, mergeKey?: string) => {
@@ -412,7 +453,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     const liveId = history.resolveId(fieldId);
     const result = await saveSigningField(token, liveId, value);
     setSession(result.session);
-    setPage(result.field.page);
+    revealField(liveId);
     setSelectedFieldId(liveId);
   };
 
@@ -437,7 +478,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     setSession(created.session);
     history.remapId(fieldId, created.field.id);
     setSelectedFieldId(created.field.id);
-    setPage(created.field.page);
+    revealField(created.field.id);
   };
 
   const fill = async (field: SigningField, value: unknown) => {
@@ -487,7 +528,6 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     void rememberInAccount(kind, next);
     setPickerOpen(false);
     setPickerTarget(null);
-    setPage(field.page);
     setSelectedFieldId(field.id);
     await fill(field, { text: next.text, image: next.image });
   };
@@ -497,7 +537,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   const createRemote = async (input: NewFieldInput) => {
     const result = await createSigningField(token, input);
     setSession(result.session);
-    setPage(result.field.page);
+    revealField(result.field.id);
     return result.field;
   };
 
@@ -610,7 +650,6 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
       return;
     }
     setSelectedFieldId(field.id);
-    setPage(field.page);
     const currentText = field.completed ? parseAppearance(field.value)?.text ?? "" : "";
     switch (field.type) {
       case "checkbox": {
@@ -713,7 +752,6 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   const pendingScrollRef = useRef<string | null>(null);
   const goToField = (field: SigningField) => {
     pendingScrollRef.current = field.id;
-    setPage(field.page);
     setSelectedFieldId(field.id);
     setArmedType(null);
     // The field's page may still be rendering, so try a few frames.
@@ -739,6 +777,12 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     }
     setBusy(true);
     try {
+      // The completion page shows the legal name the signer typed, which the session doesn't store.
+      try {
+        if (fullName.trim()) window.sessionStorage.setItem(`yoursign.signed-name:${token}`, fullName.trim());
+      } catch {
+        // Storage can be unavailable (private mode); the page falls back to the recipient name.
+      }
       const completed = await completeSigning(token);
       const redirect = safeRedirect(completed.envelope.redirectUrl);
       if (redirect) {
@@ -765,14 +809,40 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   }
 
   const pageCount = Math.max(document.pageCount, renderedPages);
+  const documentSrc = signingDocumentPath(token, document.id);
   const byPosition = (a: SigningField, b: SigningField) => a.page - b.page || a.y - b.y || a.x - b.x;
   const guideField = ownFields.filter((field) => field.required && !field.completed).sort(byPosition)[0] ?? null;
+  // After the required fields, walk the unfilled optional ones once; Next skips past each.
+  const optionalFields = ownFields.filter((field) => !field.required);
+  const optionalQueue = guideField ? [] : optionalFields.filter((field) => !field.completed && !visitedOptional.has(field.id)).sort(byPosition);
+  const optionalField = optionalQueue[0] ?? null;
+  const tagField = guideField ?? optionalField;
   const anyFilled = ownFields.some((field) => field.completed);
   // Fresh self-sign layout: nothing to sign yet, so prompt for a signature field.
   const needsFields = layoutMode && session.recipient.role === "signer" && ownFields.length === 0;
   const guideLabel = guideField ? (anyFilled ? "Next" : "Start") : null;
   const requiredTotal = ownFields.filter((field) => field.required).length;
   const requiredDone = requiredTotal - remaining;
+  const progressText = `${requiredDone} of ${requiredTotal} required${optionalFields.length ? ` · ${optionalFields.length} optional` : ""}`;
+  const goToOptional = (field: SigningField) => {
+    setVisitedOptional((current) => new Set(current).add(field.id));
+    goToField(field);
+  };
+  // Remaining required fields per page, for the thumbnail badges.
+  const pageStatus = (pageNumber: number) => {
+    const onPage = ownFields.filter((field) => field.page === pageNumber && field.required);
+    if (onPage.length === 0) return null;
+    const open = onPage.filter((field) => !field.completed).length;
+    return open === 0 ? (
+      <span className="grid size-4 place-items-center rounded-full bg-emerald-500 text-white shadow" title="All required fields done">
+        <Check className="size-2.5" />
+      </span>
+    ) : (
+      <span className="grid h-4 min-w-4 place-items-center rounded-full bg-amber-400 px-1 text-[9px] font-bold text-black shadow" title={`${open} required field${open === 1 ? "" : "s"} left`}>
+        {open}
+      </span>
+    );
+  };
   const isApprover = session.recipient.role === "approver";
   const finishLabel = isApprover ? t("finishApprove") : t("finishSubmit");
   const canFinish =
@@ -800,9 +870,9 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
           <p className="truncate text-[11px] text-muted-foreground">
             {needsFields
               ? "Add a signature field to start"
-              : isApprover
+              : isApprover && requiredTotal === 0 && optionalFields.length === 0
               ? t("approvalProgress")
-              : t("fieldProgress", { current: Math.min(requiredDone + (remaining > 0 ? 1 : 0), Math.max(requiredTotal, 1)), total: Math.max(requiredTotal, 1) })}
+              : progressText}
           </p>
         </div>
         {layoutMode || history.canUndo || history.canRedo ? (
@@ -834,19 +904,23 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
         <Button
           size="sm"
           className="shrink-0 rounded-full bg-amber-400 px-4 font-semibold text-black shadow-sm hover:bg-amber-300"
-          onClick={() => (needsFields ? setArmedType("signature") : guideField ? goToField(guideField) : void finish())}
+          onClick={() =>
+            needsFields ? setArmedType("signature") : guideField ? (selectedFieldId === guideField.id ? activate(guideField) : goToField(guideField)) : optionalField ? goToOptional(optionalField) : void finish()
+          }
           disabled={busy}
           title={
             needsFields
               ? "Pick where your signature goes"
               : guideField
                 ? `Go to ${guideField.label ?? SIGNING_FIELD_LABELS[guideField.type]}`
-                : undefined
+                : optionalField
+                  ? `Optional: ${optionalField.label ?? SIGNING_FIELD_LABELS[optionalField.type]}. Click again to skip to the next one.`
+                  : undefined
           }
         >
           {busy ? <Loader2 className="size-4 animate-spin" /> : null}
-          {needsFields ? "Add signature" : (guideLabel ?? finishLabel)}
-          {guideField || needsFields ? <ArrowRight className="size-4 rtl:rotate-180" /> : null}
+          {needsFields ? "Add signature" : (guideLabel ?? (optionalField ? `Review optional (${optionalQueue.length})` : finishLabel))}
+          {guideField || optionalField || needsFields ? <ArrowRight className="size-4 rtl:rotate-180" /> : null}
         </Button>
       </header>
       {error ? <p className="shrink-0 bg-destructive/5 px-4 py-2 text-xs text-destructive">{error}</p> : null}
@@ -865,10 +939,21 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
       />
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <section ref={pageAreaRef} className="relative min-h-0 flex-1 overflow-auto">
-          <div className="sticky top-0 z-10 flex justify-center px-3 py-3">
-            <div className="flex flex-col items-center gap-2">
-              <PdfPager page={page} pageCount={pageCount} onChange={setPage} />
+        {pageCount > 1 ? (
+          <nav aria-label="Pages" className="hidden w-[128px] shrink-0 overflow-y-auto border-e bg-background/70 py-4 lg:block">
+            <PdfThumbnails
+              src={documentSrc}
+              currentPage={page}
+              onSelect={(target) => pagesRef.current?.scrollToPage(target)}
+              badge={pageStatus}
+            />
+          </nav>
+        ) : null}
+        <section ref={setPageAreaRef} className="relative min-h-0 flex-1 overflow-auto">
+          {/* Zero-height sticky holder: page controls float in the corner without pushing or covering the page top. */}
+          <div className="pointer-events-none sticky top-3 z-30 flex h-0 justify-end px-3">
+            <div className="pointer-events-auto flex flex-col items-end gap-2">
+              <PdfPager page={page} pageCount={pageCount} onChange={(target) => pagesRef.current?.scrollToPage(target)} />
               {layoutMode && armedType ? (
                 <div className="flex items-center gap-2 rounded-full border border-primary/40 bg-background/95 px-3 py-1 text-xs font-medium shadow-sm">
                   <span>
@@ -881,81 +966,88 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
               ) : null}
             </div>
           </div>
-          <div className="flex justify-center-safe px-3 pb-10 sm:px-4">
-            <PdfPage
-              src={signingDocumentPath(token, document.id)}
-              page={page}
+          <div className="flex justify-center-safe px-3 pb-10 pt-12 sm:px-4 lg:pt-4">
+            <PdfPages
+              ref={pagesRef}
+              src={documentSrc}
               width={pageWidth}
+              scrollRoot={pageArea}
               onDocumentLoad={({ pageCount: count }) => setRenderedPages(count)}
-            >
-              <SigningOverlaySurface onBackgroundClick={() => setSelectedFieldId(null)}>
-                {fields
-                  .filter((field) => {
-                    const shown = displayField(field, fieldOverrides[field.id]);
-                    return shown.page === page;
-                  })
-                  .map((field) => {
-                    const shown = displayField(field, fieldOverrides[field.id]);
-                    const isSelected = selectedFieldId === field.id;
-                    const isOwn = field.recipientId === session.recipient.id;
-                    return (
-                      <SigningFieldOverlay
-                        key={field.id}
-                        fieldId={field.id}
-                        busy={busy}
-                        // Only a self-signer laying out their own document may move fields; others fill them where the sender put them.
-                        movable={layoutMode && isSelected && isOwn}
-                        readOnly={!isOwn}
-                        field={shown}
-                        selected={isSelected}
-                        appearance={parseAppearance(field.value)}
-                        onActivate={() => handleFieldClick(field)}
-                        onPlacementChange={(placement) => schedulePlacement(field.id, placement)}
-                        onPlacementCommit={() => commitPlacement(field.id)}
-                        onRemove={layoutMode && isOwn ? () => void removeField(field.id) : undefined}
-                      />
-                    );
-                  })}
-                {guideField && guideField.page === page && !armedType ? (
-                  <button
-                    type="button"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      goToField(guideField);
-                      activate(guideField);
-                    }}
-                    className={cn(
-                      "absolute z-40 flex items-center gap-1 rounded-md bg-amber-400 px-2 py-1 text-[11px] font-bold text-black shadow-md transition hover:bg-amber-300",
-                      guideField.x + guideField.width < 80 ? "-translate-y-1/2" : "-translate-y-full",
-                    )}
-                    // Sit to the right of the field (pointing back at it) so the document's own label
-                    // on the left stays readable; near the right edge, sit just above the field instead.
-                    style={
-                      guideField.x + guideField.width < 80
-                        ? { top: `${guideField.y + guideField.height / 2}%`, left: `${guideField.x + guideField.width + 0.8}%` }
-                        : { top: `${Math.max(0, guideField.y - 0.4)}%`, left: `${guideField.x}%` }
-                    }
-                  >
-                    <ArrowRight className="size-3 rotate-180 rtl:rotate-0" />
-                    {guideField.type === "signature" || guideField.type === "initials" ? "Sign" : "Fill"}
-                  </button>
-                ) : null}
-              </SigningOverlaySurface>
-              {layoutMode && armedType ? (
-                <FieldPlacementLayer
-                  size={SIGNING_FIELD_SIZES[armedType]}
-                  label={SIGNING_FIELD_LABELS[armedType]}
-                  onPlace={(placement, { keepPlacing }) => {
-                    const type = armedType;
-                    if (!keepPlacing) {
-                      setArmedType(null);
-                    }
-                    void addField(type, { ...placement, page });
-                  }}
-                  onCancel={() => setArmedType(null)}
-                />
-              ) : null}
-            </PdfPage>
+              onPageInView={(inView) => {
+                pageRef.current = inView;
+                setPageInView(inView);
+              }}
+              renderOverlay={(pageNumber) => (
+                <>
+                  <SigningOverlaySurface onBackgroundClick={() => setSelectedFieldId(null)}>
+                    {fields
+                      .filter((field) => displayField(field, fieldOverrides[field.id]).page === pageNumber)
+                      .map((field) => {
+                        const shown = displayField(field, fieldOverrides[field.id]);
+                        const isSelected = selectedFieldId === field.id;
+                        const isOwn = field.recipientId === session.recipient.id;
+                        return (
+                          <SigningFieldOverlay
+                            key={field.id}
+                            fieldId={field.id}
+                            busy={busy}
+                            // Only a self-signer laying out their own document may move fields; others fill them where the sender put them.
+                            movable={layoutMode && isSelected && isOwn}
+                            readOnly={!isOwn}
+                            field={shown}
+                            selected={isSelected}
+                            appearance={parseAppearance(field.value)}
+                            onActivate={() => handleFieldClick(field)}
+                            onPlacementChange={(placement) => schedulePlacement(field.id, placement)}
+                            onPlacementCommit={() => commitPlacement(field.id)}
+                            onRemove={layoutMode && isOwn ? () => void removeField(field.id) : undefined}
+                          />
+                        );
+                      })}
+                    {tagField && tagField.page === pageNumber && !armedType ? (
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (tagField === optionalField) setVisitedOptional((current) => new Set(current).add(tagField.id));
+                          goToField(tagField);
+                          activate(tagField);
+                        }}
+                        className={cn(
+                          "absolute z-40 flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-bold text-black shadow-md transition",
+                          tagField === guideField ? "bg-amber-400 hover:bg-amber-300" : "bg-sky-300 hover:bg-sky-200",
+                          tagField.x + tagField.width < 80 ? "-translate-y-1/2" : "-translate-y-full",
+                        )}
+                        // Sit to the right of the field (pointing back at it) so the document's own label
+                        // on the left stays readable; near the right edge, sit just above the field instead.
+                        style={
+                          tagField.x + tagField.width < 80
+                            ? { top: `${tagField.y + tagField.height / 2}%`, left: `${tagField.x + tagField.width + 0.8}%` }
+                            : { top: `${Math.max(0, tagField.y - 0.4)}%`, left: `${tagField.x}%` }
+                        }
+                      >
+                        <ArrowRight className="size-3 rotate-180 rtl:rotate-0" />
+                        {tagField === optionalField ? "Optional" : tagField.type === "signature" || tagField.type === "initials" ? "Sign" : "Fill"}
+                      </button>
+                    ) : null}
+                  </SigningOverlaySurface>
+                  {layoutMode && armedType ? (
+                    <FieldPlacementLayer
+                      size={SIGNING_FIELD_SIZES[armedType]}
+                      label={SIGNING_FIELD_LABELS[armedType]}
+                      onPlace={(placement, { keepPlacing }) => {
+                        const type = armedType;
+                        if (!keepPlacing) {
+                          setArmedType(null);
+                        }
+                        void addField(type, { ...placement, page: pageNumber });
+                      }}
+                      onCancel={() => setArmedType(null)}
+                    />
+                  ) : null}
+                </>
+              )}
+            />
           </div>
         </section>
 
@@ -981,7 +1073,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
                   {layoutMode
                     ? "Drag to move, use the corner handle to resize, click again to fill or change it. Arrow keys nudge, Delete removes, Ctrl+Z undoes."
-                    : "Drag to move on the page. Use the blue corner handle to resize."}
+                    : "Click a field to fill it, or click a filled field to change it."}
                 </p>
                 <div className="mt-3 flex flex-wrap gap-2">
                   {selectedField.recipientId === session.recipient.id ? (

@@ -3,10 +3,11 @@
 import { ArrowRight, Download, Loader2, ShieldCheck, XCircle } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { useRouter } from "next/navigation";
-import { use, useEffect, useState } from "react";
+import { use, useCallback, useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { PdfPage, PdfPager } from "@/components/shared/pdf-page";
+import { PdfPages } from "@/components/shared/pdf-document";
+import { appearanceFromValue, SigningFieldOverlay, SigningOverlaySurface } from "@/components/signing/signing-field-overlay";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { signingLinkErrorMessage } from "@/lib/field-placement";
 import { ApiError, declineSigning, getSigningSession, signingAttachmentPath, signingDocumentPath, viewSigningSession, type SigningSession } from "@/lib/platform-api";
@@ -21,8 +22,14 @@ export default function RecipientDocumentReviewPage({ params }: { params: Promis
   const [declineOpen, setDeclineOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
-  const [page, setPage] = useState(1);
-  const [renderedPages, setRenderedPages] = useState(1);
+  // The preview fills its column up to a comfortable reading width, and shrinks on phones.
+  const [docWidth, setDocWidth] = useState(720);
+  const measureRef = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return;
+    const update = () => setDocWidth(Math.max(280, Math.min(720, Math.floor(element.clientWidth))));
+    update();
+    new ResizeObserver(update).observe(element);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -150,9 +157,28 @@ export default function RecipientDocumentReviewPage({ params }: { params: Promis
         </label>
       </section>
       {document ? (
-        <div className="flex flex-col items-center gap-3">
-          <PdfPager page={page} pageCount={Math.max(document.pageCount, renderedPages)} onChange={setPage} />
-          <PdfPage src={signingDocumentPath(token, document.id)} page={page} width={720} onDocumentLoad={({ pageCount }) => setRenderedPages(pageCount)} />
+        <div ref={measureRef} className="w-full">
+          {/* Every page, with what earlier recipients already filled in, so an approver reviews the real document. */}
+          <PdfPages
+            src={signingDocumentPath(token, document.id)}
+            width={docWidth}
+            renderOverlay={(pageNumber) => (
+              <SigningOverlaySurface>
+                {session.fields
+                  .filter((field) => field.page === pageNumber)
+                  .map((field) => (
+                    <SigningFieldOverlay
+                      key={field.id}
+                      field={field}
+                      readOnly
+                      appearance={appearanceFromValue(field.value)}
+                      className={appearanceFromValue(field.value) ? "bg-transparent shadow-none ring-1 ring-emerald-500/40" : "opacity-60"}
+                      onPlacementChange={() => undefined}
+                    />
+                  ))}
+              </SigningOverlaySurface>
+            )}
+          />
         </div>
       ) : (
         <div className="grid min-h-[320px] place-items-center rounded-3xl border text-sm text-muted-foreground">No documents</div>

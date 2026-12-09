@@ -12,6 +12,13 @@ export default function SigningCompletedPage({ params }: { params: Promise<{ tok
   const { token } = use(params);
   const t = useTranslations("RecipientSigning");
   const [session, setSession] = useState<SigningSession | null>(null);
+  const [signedName] = useState(() => {
+    try {
+      return typeof window === "undefined" ? null : window.sessionStorage.getItem(`yoursign.signed-name:${token}`);
+    } catch {
+      return null;
+    }
+  });
 
   useEffect(() => {
     getSigningSession(token)
@@ -38,12 +45,20 @@ export default function SigningCompletedPage({ params }: { params: Promise<{ tok
           {session.envelope.title}
         </p>
         <p className="mt-2">
-          <span className="text-muted-foreground">Signed by: </span>
-          {session.recipient.name} ({session.recipient.email})
+          <span className="text-muted-foreground">{session.recipient.role === "approver" ? "Approved by: " : "Signed by: "}</span>
+          {signedName || session.recipient.name} ({session.recipient.email})
         </p>
         <p className="mt-2">
-          <span className="text-muted-foreground">Status: </span>
-          {session.recipient.status}
+          <span className="text-muted-foreground">Your part: </span>
+          {session.recipient.status === "completed" ? "Done" : session.recipient.status}
+        </p>
+        <p className="mt-2">
+          <span className="text-muted-foreground">Envelope: </span>
+          {session.envelope.status === "completed"
+            ? "Completed by everyone"
+            : session.envelope.status === "in_progress"
+              ? "Waiting for other recipients"
+              : session.envelope.status.replace(/_/g, " ")}
         </p>
       </div>
       <div className="mt-6 flex flex-wrap justify-center gap-2">
