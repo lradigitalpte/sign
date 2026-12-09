@@ -5,21 +5,12 @@ import {
   BarChart3,
   Bell,
   Building2,
-  ClipboardList,
   CreditCard,
   FileText,
-  Fingerprint,
-  Globe,
   HardDrive,
-  KeyRound,
-  Lock,
   Palette,
   ShieldCheck,
-  Tag,
-  Terminal,
   User,
-  Users,
-  Webhook,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -31,24 +22,17 @@ const MAIN_NAV = [
   { href: "/settings/company", label: "Organization", icon: Building2 },
   { href: "/settings/branding", label: "Branding", icon: Palette },
   { href: "/settings/notifications", label: "Notifications", icon: Bell },
-  { href: "/settings/public-profile", label: "Public Profile", icon: Globe },
   { href: "/settings/billing", label: "Billing", icon: CreditCard },
   { href: "/settings/invoices", label: "Invoices", icon: FileText },
   { href: "/settings/usage", label: "Usage", icon: BarChart3 },
-  { href: "/settings/api-keys", label: "API Keys", icon: KeyRound },
-  { href: "/settings/webhooks", label: "Webhooks", icon: Webhook },
-  { href: "/settings/tags", label: "Tags", icon: Tag },
 ];
 
+// Not listed because their pages are still "coming soon" stubs (routes kept):
+// public-profile, api-keys, webhooks, tags, sso, scim, verification, audit, developer-logs, crypto-keys.
+
 const ENTERPRISE_NAV = [
-  { href: "/settings/sso", label: "SAML SSO", icon: Lock },
-  { href: "/settings/scim", label: "SCIM", icon: Users },
-  { href: "/settings/verification", label: "ID Verification", icon: Fingerprint },
-  { href: "/settings/audit", label: "Audit Log", icon: ClipboardList },
-  { href: "/settings/developer-logs", label: "Dev Logs", icon: Terminal },
   { href: "/settings/retention", label: "Retention & legal hold", icon: Archive },
   { href: "/settings/storage", label: "Document Storage", icon: HardDrive },
-  { href: "/settings/crypto-keys", label: "Crypto Keys", icon: KeyRound },
 ];
 
 export function SettingsNav({ variant = "inline" }: { variant?: "inline" | "persistent" }) {

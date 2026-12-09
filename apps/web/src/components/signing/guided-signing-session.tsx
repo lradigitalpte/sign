@@ -1,11 +1,12 @@
 "use client";
 
-import { ArrowLeft, Check, ImageUp, Loader2, PenLine, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, CalendarDays, Check, ImageUp, Loader2, PenLine, Redo2, Trash2, Undo2 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { FieldPlacementLayer } from "@/components/signing/field-placement-layer";
 import { SignatureFontPicker } from "@/components/signing/signature-font-picker";
 import { SigningFieldPalette } from "@/components/signing/signing-field-palette";
 import { SigningFieldOverlay, SigningOverlaySurface } from "@/components/signing/signing-field-overlay";
@@ -16,9 +17,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useSignaturePreferences } from "@/hooks/use-envelope-api";
+import { handleUndoShortcut, isTypingTarget, useUndoHistory } from "@/hooks/use-undo-history";
 import { signatureFontById } from "@/lib/signature-fonts";
 import { CHECKERBOARD_CLASS, renderTypedSignaturePng, SIGNATURE_INK_COLORS, signatureInkById, trimTransparentCanvas } from "@/lib/signature-maker";
-import { clampPlacement, SIGNING_FIELD_LABELS, type FieldPlacement } from "@/lib/field-placement";
+import { clampPlacement, signingLinkErrorMessage, SIGNING_FIELD_LABELS, SIGNING_FIELD_SIZES, type FieldPlacement } from "@/lib/field-placement";
 import { ApiError, completeSigning, createSigningField, deleteSigningField, getSigningSession, saveSigningField, signingDocumentPath, updateSigningFieldPlacement, uploadSigningFieldFile, viewSigningSession, type SigningField, type SigningSession } from "@/lib/platform-api";
 import { cn } from "@/lib/utils";
 
@@ -101,6 +103,24 @@ function displayField(field: SigningField, override?: Partial<SigningField>) {
   return mergeField(field, override);
 }
 
+type FieldOverrides = Record<string, Partial<SigningField>>;
+
+function placementOf(field: SigningField, override?: Partial<SigningField>): FieldPlacement {
+  const shown = mergeField(field, override);
+  return { page: shown.page, x: shown.x, y: shown.y, width: shown.width, height: shown.height };
+}
+
+function completePlacement(override: Partial<SigningField> | undefined): FieldPlacement | null {
+  if (!override?.page || override.x === undefined || override.y === undefined || override.width === undefined || override.height === undefined) {
+    return null;
+  }
+  return { page: override.page, x: override.x, y: override.y, width: override.width, height: override.height };
+}
+
+function samePlacement(a: FieldPlacement, b: FieldPlacement) {
+  return a.page === b.page && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
 export function GuidedSigningSession({ token, variant, layoutMode = false }: { token: string; variant: "public" | "workspace"; layoutMode?: boolean }) {
   const t = useTranslations("RecipientSigning");
   const router = useRouter();
@@ -112,11 +132,36 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   const [busy, setBusy] = useState(false);
   const [page, setPage] = useState(1);
   const [renderedPages, setRenderedPages] = useState(1);
+  // Fit the page to the available width (phones), up to the desktop size.
+  const pageAreaRef = useRef<HTMLElement>(null);
+  const [pageWidth, setPageWidth] = useState(820);
+  useEffect(() => {
+    const area = pageAreaRef.current;
+    if (!area) return;
+    const update = () => setPageWidth(Math.max(280, Math.min(820, Math.floor(area.clientWidth - 24))));
+    const observer = new ResizeObserver(update);
+    observer.observe(area);
+    update();
+    return () => observer.disconnect();
+  }, [session]);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerTarget, setPickerTarget] = useState<SigningField | null>(null);
   const [selectedFieldId, setSelectedFieldId] = useState<string | null>(null);
-  const [fieldOverrides, setFieldOverrides] = useState<Record<string, Partial<SigningField>>>({});
+  const [fieldOverrides, setFieldOverridesState] = useState<FieldOverrides>({});
+  // Mirror of fieldOverrides so timers and async callbacks always see the latest value.
+  const fieldOverridesRef = useRef<FieldOverrides>({});
+  const setFieldOverrides = (update: (current: FieldOverrides) => FieldOverrides) => {
+    const next = update(fieldOverridesRef.current);
+    fieldOverridesRef.current = next;
+    setFieldOverridesState(next);
+  };
   const placementTimers = useRef(new Map<string, number>());
+  // Placement of each field when the current drag/resize gesture started, for undo.
+  const gestureStart = useRef(new Map<string, FieldPlacement>());
+  const [armedType, setArmedType] = useState<SigningField["type"] | null>(null);
+  const history = useUndoHistory({
+    onError: (caught) => setError(caught instanceof Error ? caught.message : "Could not undo that change."),
+  });
   const [textTarget, setTextTarget] = useState<SigningField | null>(null);
   const [choiceTarget, setChoiceTarget] = useState<SigningField | null>(null);
   const [draft, setDraft] = useState("");
@@ -150,7 +195,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
       })
       .catch((caught) => {
         if (!cancelled) {
-          setError(caught instanceof Error ? caught.message : "Unable to load signing session");
+          setError(signingLinkErrorMessage(caught));
         }
       });
 
@@ -177,69 +222,163 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     }
   }, [preferences.data]);
 
+  // Latest session for history callbacks, which outlive the render that recorded them.
+  const sessionRef = useRef<SigningSession | null>(null);
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+
   const document = session?.documents[0];
   const remaining = session?.remainingRequired ?? 0;
   const ownFields = useMemo(() => session?.fields.filter((field) => field.recipientId === session.recipient.id) ?? [], [session]);
-  const incomplete = useMemo(() => ownFields.filter((field) => !field.completed), [ownFields]);
 
   const selectedField = session?.fields.find((field) => field.id === selectedFieldId) ?? null;
 
-  const flushPlacement = async (fieldId: string) => {
+  const clearPlacementTimer = (fieldId: string) => {
     const timer = placementTimers.current.get(fieldId);
     if (timer) {
       window.clearTimeout(timer);
       placementTimers.current.delete(fieldId);
     }
-    const override = fieldOverrides[fieldId];
-    if (!override?.page || override.x === undefined || override.y === undefined || override.width === undefined || override.height === undefined) {
+  };
+
+  const dropOverride = (fieldId: string, onlyIf?: Partial<SigningField>) => {
+    setFieldOverrides((current) => {
+      if (!(fieldId in current) || (onlyIf && current[fieldId] !== onlyIf)) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[fieldId];
+      return next;
+    });
+  };
+
+  const flushPlacement = async (fieldId: string) => {
+    clearPlacementTimer(fieldId);
+    const override = fieldOverridesRef.current[fieldId];
+    const placement = completePlacement(override);
+    if (!placement) {
       return;
     }
     try {
-      const result = await updateSigningFieldPlacement(token, fieldId, {
-        page: override.page,
-        x: override.x,
-        y: override.y,
-        width: override.width,
-        height: override.height,
-      });
+      const result = await updateSigningFieldPlacement(token, fieldId, placement);
       setSession(result.session);
-      setFieldOverrides((current) => {
-        const next = { ...current };
-        delete next[fieldId];
-        return next;
-      });
+      // Keep a newer override (the field moved again while this save was in flight).
+      dropOverride(fieldId, override);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : t("loadError"));
     }
   };
 
   const flushAllPlacements = async () => {
-    const pending = Object.keys(fieldOverrides);
+    const pending = Object.keys(fieldOverridesRef.current);
     for (const fieldId of pending) {
       await flushPlacement(fieldId);
     }
   };
 
-  const schedulePlacement = (fieldId: string, placement: FieldPlacement) => {
+  const setPlacementOverride = (fieldId: string, placement: FieldPlacement) => {
     setFieldOverrides((current) => ({
       ...current,
       [fieldId]: { ...current[fieldId], ...placement },
     }));
-    const existing = placementTimers.current.get(fieldId);
-    if (existing) {
-      window.clearTimeout(existing);
-    }
+    clearPlacementTimer(fieldId);
     const timer = window.setTimeout(() => {
       void flushPlacement(fieldId);
     }, 350);
     placementTimers.current.set(fieldId, timer);
   };
 
+  const schedulePlacement = (fieldId: string, placement: FieldPlacement) => {
+    if (!gestureStart.current.has(fieldId)) {
+      const field = session?.fields.find((item) => item.id === fieldId);
+      if (field) {
+        gestureStart.current.set(fieldId, placementOf(field, fieldOverridesRef.current[fieldId]));
+      }
+    }
+    setPlacementOverride(fieldId, placement);
+  };
+
+  const applyPlacement = async (fieldId: string, placement: FieldPlacement) => {
+    const liveId = history.resolveId(fieldId);
+    clearPlacementTimer(liveId);
+    dropOverride(liveId);
+    const result = await updateSigningFieldPlacement(token, liveId, placement);
+    setSession(result.session);
+    setPage(placement.page);
+  };
+
+  const recordPlacement = (fieldId: string, before: FieldPlacement, after: FieldPlacement, mergeKey?: string) => {
+    if (samePlacement(before, after)) {
+      return;
+    }
+    history.record({
+      label: "Move field",
+      mergeKey,
+      undo: () => applyPlacement(fieldId, before),
+      redo: () => applyPlacement(fieldId, after),
+    });
+  };
+
+  const commitPlacement = (fieldId: string) => {
+    const before = gestureStart.current.get(fieldId);
+    gestureStart.current.delete(fieldId);
+    const after = completePlacement(fieldOverridesRef.current[fieldId]);
+    if (before && after) {
+      recordPlacement(fieldId, before, after);
+    }
+    void flushPlacement(fieldId);
+  };
+
+  const nudgeField = (field: SigningField, dx: number, dy: number) => {
+    const before = placementOf(field, fieldOverridesRef.current[field.id]);
+    const after = { page: before.page, ...clampPlacement(before.x + dx, before.y + dy, before.width, before.height) };
+    setPlacementOverride(field.id, after);
+    recordPlacement(field.id, before, after, `nudge:${field.id}`);
+  };
+
+  // Saves a value with no history entry (used by undo/redo and by fill).
+  const saveValue = async (fieldId: string, value: unknown) => {
+    const liveId = history.resolveId(fieldId);
+    const result = await saveSigningField(token, liveId, value);
+    setSession(result.session);
+    setPage(result.field.page);
+    setSelectedFieldId(liveId);
+  };
+
+  // Puts a field back to empty. The API cannot clear a value, so in layout mode
+  // (where the signer owns the field) it is re-created empty in the same place.
+  const resetField = async (fieldId: string) => {
+    const liveId = history.resolveId(fieldId);
+    const field = sessionRef.current?.fields.find((item) => item.id === liveId);
+    if (!field) return;
+    const result = await deleteSigningField(token, liveId);
+    setSession(result.session);
+    const created = await createSigningField(token, {
+      documentId: field.documentId,
+      type: field.type,
+      page: field.page,
+      x: field.x,
+      y: field.y,
+      width: field.width,
+      height: field.height,
+      label: field.label ?? SIGNING_FIELD_LABELS[field.type],
+    });
+    setSession(created.session);
+    history.remapId(fieldId, created.field.id);
+    setSelectedFieldId(created.field.id);
+    setPage(created.field.page);
+  };
+
   const fill = async (field: SigningField, value: unknown) => {
+    const current = sessionRef.current?.fields.find((item) => item.id === field.id) ?? field;
+    const before = current.completed && current.value !== undefined && current.value !== null ? current.value : null;
+    const canReset = layoutMode && current.type !== "dropdown" && current.type !== "radio";
+    const label = `fill ${(current.label ?? SIGNING_FIELD_LABELS[current.type]).toLowerCase()}`;
     setBusy(true);
     setError(null);
     try {
-      const override = fieldOverrides[field.id];
+      const override = fieldOverridesRef.current[field.id];
       const placement =
         override?.page && override.x !== undefined && override.y !== undefined && override.width !== undefined && override.height !== undefined
           ? { page: override.page, x: override.x, y: override.y, width: override.width, height: override.height }
@@ -255,9 +394,10 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
         return next;
       });
       setSelectedFieldId(field.id);
-      const next = result.session.fields.find((item) => item.recipientId === result.session.recipient.id && !item.completed);
-      if (next && next.id !== field.id) {
-        setPage(next.page);
+      if (before !== null) {
+        history.record({ label, undo: () => saveValue(field.id, before), redo: () => saveValue(field.id, value) });
+      } else if (canReset) {
+        history.record({ label, undo: () => resetField(field.id), redo: () => saveValue(field.id, value) });
       }
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : t("loadError"));
@@ -281,6 +421,24 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     await fill(field, { text: next.text, image: next.image });
   };
 
+  type NewFieldInput = Parameters<typeof createSigningField>[1];
+
+  const createRemote = async (input: NewFieldInput) => {
+    const result = await createSigningField(token, input);
+    setSession(result.session);
+    setPage(result.field.page);
+    return result.field;
+  };
+
+  const deleteRemote = async (fieldId: string) => {
+    clearPlacementTimer(fieldId);
+    gestureStart.current.delete(fieldId);
+    dropOverride(fieldId);
+    const result = await deleteSigningField(token, fieldId);
+    setSession(result.session);
+    setSelectedFieldId((current) => (current === fieldId ? null : current));
+  };
+
   const addField = async (type: SigningField["type"], placement: FieldPlacement) => {
     if (!document || !session) {
       return;
@@ -288,7 +446,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     setBusy(true);
     setError(null);
     try {
-      const result = await createSigningField(token, {
+      const input: NewFieldInput = {
         documentId: document.id,
         type,
         page: placement.page,
@@ -297,10 +455,17 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
         width: placement.width,
         height: placement.height,
         label: SIGNING_FIELD_LABELS[type],
+      };
+      const created = await createRemote(input);
+      setSelectedFieldId(created.id);
+      history.record({
+        label: `Add ${SIGNING_FIELD_LABELS[type].toLowerCase()}`,
+        undo: () => deleteRemote(history.resolveId(created.id)),
+        redo: async () => {
+          const again = await createRemote(input);
+          history.remapId(created.id, again.id);
+        },
       });
-      setSession(result.session);
-      setSelectedFieldId(result.field.id);
-      setPage(result.field.page);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : t("loadError"));
     } finally {
@@ -309,18 +474,33 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   };
 
   const removeField = async (fieldId: string) => {
+    const field = session?.fields.find((item) => item.id === fieldId);
+    if (!field) {
+      return;
+    }
+    const placement = placementOf(field, fieldOverridesRef.current[fieldId]);
+    const input: NewFieldInput = {
+      documentId: field.documentId,
+      type: field.type,
+      ...placement,
+      label: field.label ?? SIGNING_FIELD_LABELS[field.type],
+    };
     setBusy(true);
     setError(null);
     try {
-      const result = await deleteSigningField(token, fieldId);
-      setSession(result.session);
-      if (selectedFieldId === fieldId) {
-        setSelectedFieldId(null);
-      }
-      setFieldOverrides((current) => {
-        const next = { ...current };
-        delete next[fieldId];
-        return next;
+      await deleteRemote(fieldId);
+      history.record({
+        label: `Remove ${(field.label ?? SIGNING_FIELD_LABELS[field.type]).toLowerCase()}`,
+        undo: async () => {
+          const restored = await createRemote(input);
+          history.remapId(fieldId, restored.id);
+          if (field.completed && field.value !== undefined && field.value !== null) {
+            const filled = await saveSigningField(token, restored.id, field.value);
+            setSession(filled.session);
+          }
+          setSelectedFieldId(restored.id);
+        },
+        redo: () => deleteRemote(history.resolveId(fieldId)),
       });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : t("loadError"));
@@ -329,34 +509,70 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     }
   };
 
+  const runHistory = (direction: "undo" | "redo") => {
+    if (busy) {
+      return;
+    }
+    setError(null);
+    void (direction === "undo" ? history.undo() : history.redo());
+  };
+
+  // In layout mode the first click selects a field (so it can be moved); a second click fills it.
+  const handleFieldClick = (field: SigningField) => {
+    if (layoutMode && session && field.recipientId === session.recipient.id && selectedFieldId !== field.id) {
+      setSelectedFieldId(field.id);
+      return;
+    }
+    activate(field);
+  };
+
+  const openSignaturePicker = (field: SigningField) => {
+    const name = fullName || session?.recipient.name || "";
+    const current = field.completed ? parseAppearance(field.value)?.text : undefined;
+    setDraft(current || (field.type === "initials" ? initialsFromName(name) : name));
+    setPickerTarget(field);
+    setPickerOpen(true);
+  };
+
   const activate = (field: SigningField) => {
     if (busy || !session || field.recipientId !== session.recipient.id) {
       return;
     }
     setSelectedFieldId(field.id);
     setPage(field.page);
-    if (!field.completed && (field.type === "date" || field.type === "name" || field.type === "checkbox")) {
-      void fill(field, fieldValue(field, fullName || session.recipient.name));
-      return;
-    }
-    if (!field.completed && (field.type === "signature" || field.type === "initials")) {
-      setDraft(field.type === "initials" ? initialsFromName(fullName || session.recipient.name) : fullName || session.recipient.name);
-      setPickerTarget(field);
-      setPickerOpen(true);
-      return;
-    }
-    if (!field.completed && field.type === "text") {
-      setDraft(parseAppearance(field.value)?.text || fullName || session.recipient.name);
-      setTextTarget(field);
-      return;
-    }
-    if (!field.completed && (field.type === "dropdown" || field.type === "radio")) {
-      setChoiceTarget(field);
-      return;
-    }
-    if (!field.completed && field.type === "attachment") {
-      setUploadTarget(field);
-      uploadInputRef.current?.click();
+    const currentText = field.completed ? parseAppearance(field.value)?.text ?? "" : "";
+    switch (field.type) {
+      case "checkbox": {
+        const checked = (field.value as { checked?: boolean } | null | undefined)?.checked === true;
+        void fill(field, { checked: !(field.completed && checked) });
+        return;
+      }
+      case "date":
+      case "name":
+        if (!field.completed) {
+          // One click fills today's date / the signer's name; click again to change it.
+          void fill(field, fieldValue(field, fullName || session.recipient.name));
+          return;
+        }
+        setDraft(field.type === "date" ? ((field.value as { iso?: string } | null)?.iso ?? "") : currentText);
+        setTextTarget(field);
+        return;
+      case "signature":
+      case "initials":
+        openSignaturePicker(field);
+        return;
+      case "text":
+        setDraft(currentText);
+        setTextTarget(field);
+        return;
+      case "dropdown":
+      case "radio":
+        setChoiceTarget(field);
+        return;
+      case "attachment":
+        setUploadTarget(field);
+        uploadInputRef.current?.click();
+        return;
     }
   };
 
@@ -372,6 +588,75 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
     } finally {
       setBusy(false);
     }
+  };
+
+  const keyHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  useEffect(() => {
+    keyHandlerRef.current = (event: KeyboardEvent) => {
+      if (!session || pickerOpen || textTarget || choiceTarget || isTypingTarget(event.target)) {
+        return;
+      }
+      if (handleUndoShortcut(event, { undo: () => runHistory("undo"), redo: () => runHistory("redo") })) {
+        return;
+      }
+      if (!layoutMode) {
+        return;
+      }
+      if (event.key === "Escape") {
+        if (armedType) {
+          setArmedType(null);
+        } else {
+          setSelectedFieldId(null);
+        }
+        return;
+      }
+      const field = session.fields.find((item) => item.id === selectedFieldId);
+      if (!field || field.recipientId !== session.recipient.id || busy) {
+        return;
+      }
+      if (event.key === "Delete" || event.key === "Backspace") {
+        event.preventDefault();
+        void removeField(field.id);
+        return;
+      }
+      const step = event.shiftKey ? 2 : 0.5;
+      const deltas: Record<string, [number, number]> = {
+        ArrowLeft: [-step, 0],
+        ArrowRight: [step, 0],
+        ArrowUp: [0, -step],
+        ArrowDown: [0, step],
+      };
+      const delta = deltas[event.key];
+      if (delta) {
+        event.preventDefault();
+        nudgeField(field, delta[0], delta[1]);
+      }
+    };
+  });
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => keyHandlerRef.current(event);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const pendingScrollRef = useRef<string | null>(null);
+  const goToField = (field: SigningField) => {
+    pendingScrollRef.current = field.id;
+    setPage(field.page);
+    setSelectedFieldId(field.id);
+    setArmedType(null);
+    // The field's page may still be rendering, so try a few frames.
+    let tries = 0;
+    const tryScroll = () => {
+      const element = window.document.querySelector<HTMLElement>(`[data-field-id="${field.id}"]`);
+      if (element) {
+        element.scrollIntoView({ block: "center", inline: "center", behavior: "smooth" });
+        pendingScrollRef.current = null;
+      } else if (tries++ < 20 && pendingScrollRef.current === field.id) {
+        window.setTimeout(tryScroll, 50);
+      }
+    };
+    window.setTimeout(tryScroll, 0);
   };
 
   const finish = async () => {
@@ -409,6 +694,10 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
   }
 
   const pageCount = Math.max(document.pageCount, renderedPages);
+  const byPosition = (a: SigningField, b: SigningField) => a.page - b.page || a.y - b.y || a.x - b.x;
+  const guideField = ownFields.filter((field) => field.required && !field.completed).sort(byPosition)[0] ?? null;
+  const anyFilled = ownFields.some((field) => field.completed);
+  const guideLabel = guideField ? (anyFilled ? "Next" : "Start") : null;
   const requiredTotal = ownFields.filter((field) => field.required).length;
   const requiredDone = requiredTotal - remaining;
   const isApprover = session.recipient.role === "approver";
@@ -440,9 +729,42 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
               : t("fieldProgress", { current: Math.min(requiredDone + (remaining > 0 ? 1 : 0), Math.max(requiredTotal, 1)), total: Math.max(requiredTotal, 1) })}
           </p>
         </div>
-        <Button size="sm" className="hidden shrink-0 sm:inline-flex" onClick={() => void finish()} disabled={busy || !canFinish}>
+        {layoutMode || history.canUndo || history.canRedo ? (
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-8"
+              disabled={busy || !history.canUndo}
+              onClick={() => runHistory("undo")}
+              aria-label="Undo"
+              title={history.undoLabel ? `Undo ${history.undoLabel} (Ctrl+Z)` : "Undo (Ctrl+Z)"}
+            >
+              {history.busy ? <Loader2 className="size-4 animate-spin" /> : <Undo2 className="size-4" />}
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-8"
+              disabled={busy || !history.canRedo}
+              onClick={() => runHistory("redo")}
+              aria-label="Redo"
+              title={history.redoLabel ? `Redo ${history.redoLabel} (Ctrl+Shift+Z)` : "Redo (Ctrl+Shift+Z)"}
+            >
+              <Redo2 className="size-4" />
+            </Button>
+          </div>
+        ) : null}
+        <Button
+          size="sm"
+          className="shrink-0 rounded-full bg-amber-400 px-4 font-semibold text-black shadow-sm hover:bg-amber-300"
+          onClick={() => (guideField ? goToField(guideField) : void finish())}
+          disabled={busy}
+          title={guideField ? `Go to ${guideField.label ?? SIGNING_FIELD_LABELS[guideField.type]}` : undefined}
+        >
           {busy ? <Loader2 className="size-4 animate-spin" /> : null}
-          {finishLabel}
+          {guideLabel ?? finishLabel}
+          {guideField ? <ArrowRight className="size-4 rtl:rotate-180" /> : null}
         </Button>
       </header>
       {error ? <p className="shrink-0 bg-destructive/5 px-4 py-2 text-xs text-destructive">{error}</p> : null}
@@ -461,15 +783,27 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
       />
 
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <section className="relative min-h-0 flex-1 overflow-auto">
+        <section ref={pageAreaRef} className="relative min-h-0 flex-1 overflow-auto">
           <div className="sticky top-0 z-10 flex justify-center px-3 py-3">
-            <PdfPager page={page} pageCount={pageCount} onChange={setPage} />
+            <div className="flex flex-col items-center gap-2">
+              <PdfPager page={page} pageCount={pageCount} onChange={setPage} />
+              {layoutMode && armedType ? (
+                <div className="flex items-center gap-2 rounded-full border border-primary/40 bg-background/95 px-3 py-1 text-xs font-medium shadow-sm">
+                  <span>
+                    Click on the page to place <strong>{SIGNING_FIELD_LABELS[armedType]}</strong> · Shift+click to place more · Esc to cancel
+                  </span>
+                  <button type="button" className="font-semibold text-primary hover:underline" onClick={() => setArmedType(null)}>
+                    Cancel
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
-          <div className="flex justify-center px-4 pb-10">
+          <div className="flex justify-center-safe px-3 pb-10 sm:px-4">
             <PdfPage
               src={signingDocumentPath(token, document.id)}
               page={page}
-              width={820}
+              width={pageWidth}
               onDocumentLoad={({ pageCount: count }) => setRenderedPages(count)}
             >
               <SigningOverlaySurface onBackgroundClick={() => setSelectedFieldId(null)}>
@@ -485,19 +819,54 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
                     return (
                       <SigningFieldOverlay
                         key={field.id}
+                        fieldId={field.id}
                         busy={busy}
                         movable={isSelected && isOwn}
                         readOnly={!isOwn}
                         field={shown}
                         selected={isSelected}
                         appearance={parseAppearance(field.value)}
-                        onActivate={() => activate(field)}
+                        onActivate={() => handleFieldClick(field)}
                         onPlacementChange={(placement) => schedulePlacement(field.id, placement)}
-                        onPlacementCommit={() => void flushPlacement(field.id)}
+                        onPlacementCommit={() => commitPlacement(field.id)}
+                        onRemove={layoutMode && isOwn ? () => void removeField(field.id) : undefined}
                       />
                     );
                   })}
+                {guideField && guideField.page === page && !armedType ? (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      goToField(guideField);
+                      activate(guideField);
+                    }}
+                    className="absolute z-40 flex -translate-y-1/2 items-center gap-1 rounded-md bg-amber-400 px-2 py-1 text-[11px] font-bold text-black shadow-md transition hover:bg-amber-300"
+                    style={
+                      guideField.x > 12
+                        ? { top: `${guideField.y + guideField.height / 2}%`, right: `${100 - guideField.x + 0.6}%` }
+                        : { top: `${guideField.y + guideField.height / 2}%`, left: `${guideField.x + guideField.width + 0.6}%` }
+                    }
+                  >
+                    {guideField.type === "signature" || guideField.type === "initials" ? "Sign" : "Fill"}
+                    <ArrowRight className={cn("size-3", guideField.x <= 12 && "rotate-180")} />
+                  </button>
+                ) : null}
               </SigningOverlaySurface>
+              {layoutMode && armedType ? (
+                <FieldPlacementLayer
+                  size={SIGNING_FIELD_SIZES[armedType]}
+                  label={SIGNING_FIELD_LABELS[armedType]}
+                  onPlace={(placement, { keepPlacing }) => {
+                    const type = armedType;
+                    if (!keepPlacing) {
+                      setArmedType(null);
+                    }
+                    void addField(type, { ...placement, page });
+                  }}
+                  onCancel={() => setArmedType(null)}
+                />
+              ) : null}
             </PdfPage>
           </div>
         </section>
@@ -515,35 +884,29 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
             </div>
 
             {layoutMode ? (
-              <SigningFieldPalette
-                busy={busy}
-                onAdd={(type, placement) => {
-                  void addField(type, { ...placement, page });
-                }}
-              />
+              <SigningFieldPalette busy={busy} armedType={armedType} onArm={setArmedType} />
             ) : null}
 
             {selectedField ? (
               <div className="rounded-2xl border border-primary/30 bg-primary/5 p-4">
                 <p className="text-sm font-semibold">{selectedField.label ?? selectedField.type}</p>
                 <p className="mt-1 text-xs leading-5 text-muted-foreground">
-                  Drag to move on the page. Use the blue corner handle to resize.
+                  {layoutMode
+                    ? "Drag to move, use the corner handle to resize, click again to fill or change it. Arrow keys nudge, Delete removes, Ctrl+Z undoes."
+                    : "Drag to move on the page. Use the blue corner handle to resize."}
                 </p>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {(selectedField.type === "signature" || selectedField.type === "initials") && !selectedField.completed ? (
-                    <Button
-                      size="sm"
-                      onClick={() => {
-                        setDraft(
-                          selectedField.type === "initials"
-                            ? initialsFromName(fullName || session.recipient.name)
-                            : fullName || session.recipient.name,
-                        );
-                        setPickerTarget(selectedField);
-                        setPickerOpen(true);
-                      }}
-                    >
-                      Choose {selectedField.type === "initials" ? "initials" : "signature"}
+                  {selectedField.recipientId === session.recipient.id ? (
+                    <Button size="sm" disabled={busy} onClick={() => activate(selectedField)}>
+                      {selectedField.type === "signature" || selectedField.type === "initials"
+                        ? `${selectedField.completed ? "Change" : "Choose"} ${selectedField.type === "initials" ? "initials" : "signature"}`
+                        : selectedField.type === "checkbox"
+                          ? selectedField.completed && (selectedField.value as { checked?: boolean } | null)?.checked
+                            ? "Uncheck"
+                            : "Check"
+                          : selectedField.completed
+                            ? "Edit value"
+                            : "Fill"}
                     </Button>
                   ) : null}
                   {layoutMode ? (
@@ -556,7 +919,9 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
               </div>
             ) : (
               <p className="rounded-xl border border-dashed px-3 py-2 text-xs text-muted-foreground">
-                Click a field on the document to select it, then drag or resize.
+                {layoutMode
+                  ? "Click a field to select it, drag to move, click again to fill."
+                  : "Click a field on the document to select it, then drag or resize."}
               </p>
             )}
 
@@ -593,7 +958,7 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
                 {remaining} remaining
               </p>
               <div className="mt-2 space-y-1.5">
-                {(incomplete.length ? incomplete : ownFields).map((field) => (
+                {[...ownFields].sort(byPosition).map((field) => (
                   <button
                     key={field.id}
                     type="button"
@@ -652,7 +1017,26 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
           <DialogHeader>
             <DialogTitle>{textTarget?.label ?? t("clickToFill")}</DialogTitle>
           </DialogHeader>
-          <Input value={draft} onChange={(event) => setDraft(event.target.value)} />
+          {textTarget?.type === "date" ? (
+            <div className="relative">
+              <CalendarDays className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input type="date" className="pl-9" value={draft} onChange={(event) => setDraft(event.target.value)} />
+            </div>
+          ) : (
+            <Input
+              autoFocus
+              value={draft}
+              placeholder={textTarget?.type === "name" ? "Full name" : "Type here"}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && draft.trim() && textTarget) {
+                  const field = textTarget;
+                  setTextTarget(null);
+                  void fill(field, { text: draft.trim() });
+                }
+              }}
+            />
+          )}
           <DialogFooter>
             <Button
               disabled={busy || !draft.trim()}
@@ -660,10 +1044,15 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
                 if (!textTarget) return;
                 const field = textTarget;
                 setTextTarget(null);
+                if (field.type === "date") {
+                  const iso = draft.trim();
+                  void fill(field, { iso, text: new Date(`${iso}T00:00:00`).toLocaleDateString() });
+                  return;
+                }
                 void fill(field, { text: draft.trim() });
               }}
             >
-              {t("adoptSubmit")}
+              Save
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -686,9 +1075,13 @@ export function GuidedSigningSession({ token, variant, layoutMode = false }: { t
                   setChoiceTarget(null);
                   void fill(field, { text: option });
                 }}
-                className="flex w-full items-center rounded-xl border px-3 py-2.5 text-left text-sm transition hover:border-primary hover:bg-primary/5"
+                className={cn(
+                  "flex w-full items-center justify-between rounded-xl border px-3 py-2.5 text-left text-sm transition hover:border-primary hover:bg-primary/5",
+                  choiceTarget?.completed && parseAppearance(choiceTarget.value)?.text === option && "border-primary bg-primary/5 font-semibold",
+                )}
               >
                 {option}
+                {choiceTarget?.completed && parseAppearance(choiceTarget.value)?.text === option ? <Check className="size-4 text-primary" /> : null}
               </button>
             ))}
           </div>

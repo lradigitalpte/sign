@@ -21,6 +21,8 @@ type Stamp struct {
 	Height float64
 	Text   string
 	Image  []byte
+	// Checked draws a check mark (checkbox fields) instead of Text or Image.
+	Checked bool
 }
 
 func CountPages(data []byte) (int, error) {

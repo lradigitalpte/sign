@@ -167,6 +167,7 @@
     "language": "Language"
   },
   "AppShell": {
+    "tools": "Tools",
     "productName": "Signing workspace",
     "tagline": "Secure agreements",
     "companies": "Companies",
