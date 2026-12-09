@@ -139,14 +139,14 @@ func drawStampText(dc *gg.Context, text string, boxX, boxY, boxW, boxH float64) 
 	return nil
 }
 
-func renderPageOverlay(pageW, pageH float64, stamps []Stamp) ([]byte, error) {
-	if len(stamps) == 0 {
-		return nil, nil
-	}
-	width := int(math.Round(pageW * OverlayScale))
-	height := int(math.Round(pageH * OverlayScale))
-	if width < 1 || height < 1 {
-		return nil, fmt.Errorf("invalid page dimensions")
+// renderStampPNG draws one field's appearance (signature image, check mark, or text that the
+// standard PDF font can't encode) into a transparent PNG covering just that field's box, at
+// OverlayScale pixels per point. Ordinary text is written as real PDF text instead (see vector.go).
+func renderStampPNG(stamp Stamp, boxW, boxH float64) ([]byte, error) {
+	width := int(math.Max(1, math.Ceil(boxW*OverlayScale)))
+	height := int(math.Max(1, math.Ceil(boxH*OverlayScale)))
+	if boxW <= 0 || boxH <= 0 {
+		return nil, fmt.Errorf("invalid field dimensions")
 	}
 
 	dc := gg.NewContext(width, height)
@@ -154,21 +154,17 @@ func renderPageOverlay(pageW, pageH float64, stamps []Stamp) ([]byte, error) {
 	dc.SetColor(color.Transparent)
 	dc.Clear()
 
-	for _, stamp := range stamps {
-		boxX, boxY, boxW, boxH := fieldRect(pageW, pageH, stamp.X, stamp.Y, stamp.Width, stamp.Height)
-		if stamp.Checked {
-			drawStampCheck(dc, boxX, boxY, boxW, boxH)
-			continue
+	switch {
+	case stamp.Checked:
+		drawStampCheck(dc, 0, 0, boxW, boxH)
+	case len(stamp.Image) > 0:
+		img, _, err := image.Decode(bytes.NewReader(stamp.Image))
+		if err != nil {
+			return nil, fmt.Errorf("decode stamp image: %w", err)
 		}
-		if len(stamp.Image) > 0 {
-			img, _, err := image.Decode(bytes.NewReader(stamp.Image))
-			if err != nil {
-				return nil, fmt.Errorf("decode stamp image: %w", err)
-			}
-			drawStampImage(dc, img, boxX, boxY, boxW, boxH)
-			continue
-		}
-		if err := drawStampText(dc, stamp.Text, boxX, boxY, boxW, boxH); err != nil {
+		drawStampImage(dc, img, 0, 0, boxW, boxH)
+	default:
+		if err := drawStampText(dc, stamp.Text, 0, 0, boxW, boxH); err != nil {
 			return nil, err
 		}
 	}

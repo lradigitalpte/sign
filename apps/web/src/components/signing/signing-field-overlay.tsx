@@ -7,6 +7,17 @@ import { clampPlacement } from "@/lib/field-placement";
 import type { SigningField } from "@/lib/platform-api";
 import { cn } from "@/lib/utils";
 
+/** What a stored field value looks like on the page: text, a signature image, or a check mark. */
+export function appearanceFromValue(value: unknown): { text?: string; image?: string } | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  if (record.checked === true) return { text: "✓" };
+  if (record.checked === false) return null;
+  const text = typeof record.text === "string" ? record.text : typeof record.iso === "string" ? record.iso : typeof record.filename === "string" ? record.filename : "";
+  const image = typeof record.image === "string" ? record.image : undefined;
+  return text || image ? { text, image } : null;
+}
+
 type SigningFieldOverlayProps = {
   appearance?: { text?: string; image?: string } | null;
   busy?: boolean;
