@@ -2,7 +2,7 @@
 
 Original electronic-signature platform built with a Next.js frontend and Go backend.
 
-## Current applications
+## Current applicationss
 
 - `apps/web` — Next.js frontend for customers
 - `apps/admin` — Vite admin app for Signet staff (see `docs/admin-app-plan.md`)
